@@ -117,6 +117,7 @@ class WhisperKeyboardService : InputMethodService() {
             performHaptic = { haptic() },
             requestMicPermission = { hasMicPermission() },
             clipboardStore = clipboardStore,
+            peekBeforeCursor = { n -> editorText.peekBeforeCursor(n) },
         )
         return root
     }

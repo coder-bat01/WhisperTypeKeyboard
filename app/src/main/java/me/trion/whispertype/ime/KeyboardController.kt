@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.Button
@@ -41,6 +42,8 @@ import me.trion.whispertype.voice.VadAssets
 import me.trion.whispertype.voice.joinTranscriptSegments
 import java.io.File
 import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class KeyboardController(
     private val context: Context,
@@ -51,6 +54,7 @@ class KeyboardController(
     private val performHaptic: () -> Unit,
     private val requestMicPermission: () -> Boolean,
     private val clipboardStore: ClipboardStore,
+    private val peekBeforeCursor: (Int) -> String? = { null },
 ) {
     private val prefs = Prefs(context)
     private val asr = LocalAsrEngine(context)
@@ -58,7 +62,16 @@ class KeyboardController(
     private val limiter = RecordingLimiter()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var swipeDecoder: SwipeDecoder? = null
+    private val wordlistLock = Any()
+    @Volatile private var cachedWordlist: List<String>? = null
+    private val offensiveLock = Any()
+    @Volatile private var cachedOffensive: Set<String>? = null
+
+    private val swipeDecoderLock = Any()
+    @Volatile private var swipeDecoder: SwipeDecoder? = null
+    private val nextLetterLock = Any()
+    @Volatile private var nextLetterModel: NextLetterModel? = null
+    private val nextLetterLoading = AtomicBoolean(false)
 
     /** Swipe words are decoded here, off the main thread, one at a time (the decoder reuses buffers). */
     private val swipeWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -161,6 +174,7 @@ class KeyboardController(
     private var autofillShowing = false
     private val cursorBar: LinearLayout = root.findViewById(R.id.cursor_bar)
     private val panelHost: FrameLayout = root.findViewById(R.id.panel_host)
+    private val typingRows: TypingRowsLayout = root.findViewById(R.id.typing_rows)
     private val rows = listOf<LinearLayout>(
         root.findViewById(R.id.row0),
         root.findViewById(R.id.row1),
@@ -168,6 +182,20 @@ class KeyboardController(
         root.findViewById(R.id.row3),
         root.findViewById(R.id.row4)
     )
+    private val accessibilityManager =
+        context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    @Volatile private var touchExplorationEnabled = accessibilityManager?.isTouchExplorationEnabled == true
+    private val touchExplorationListener =
+        AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            touchExplorationEnabled = enabled
+        }
+    private val snapRecovery = SnapRecovery()
+    private var pendingSnappedTarget: View? = null
+    private val smartProbs = FloatArray(NextLetterModel.ALPHABET_SIZE)
+    private val smartKeyViews = arrayOfNulls<View>(DynamicHitTarget.LETTER_COUNT)
+    private val smartKeyBoxes = Array(DynamicHitTarget.LETTER_COUNT) {
+        DynamicHitTarget.KeyBox(0, 0, 0f, 0f, 0f, 0f)
+    }
 
     private var mode = KeyboardLayout.Mode.LETTERS
     private var shiftState = ShiftState.OFF
@@ -199,14 +227,16 @@ class KeyboardController(
     private var cursorVisible = false
     private var panel: Panel = Panel.NONE
     private var clearArmedUntil = 0L
-    private var emojiCatalog: EmojiCatalog? = null
+    private val catalogLock = Any()
+    @Volatile private var emojiCatalog: EmojiCatalog? = null
     private val emojiSearchSession = EmojiSearchSession()
     private val emojiSearchEngine by lazy { EmojiSearchEngine(catalog()) }
     private val emojiSuggestionEngine by lazy { EmojiSuggestionEngine(emojiSearchEngine) }
     private val emojiPanelView = EmojiPanelView(context, panelHost)
     private var emojiPanelMode = EmojiPanelMode.BROWSE
     private var activeEmojiGroup = "recents"
-    private var suggestionEngine: SuggestionEngine? = null
+    private val suggestionEngineLock = Any()
+    @Volatile private var suggestionEngine: SuggestionEngine? = null
     private var lastSuggestions: List<SuggestionItem> = emptyList()
 
     private enum class ShiftState { OFF, ONCE, LOCKED }
@@ -214,6 +244,14 @@ class KeyboardController(
     private enum class EmojiPanelMode { BROWSE, SEARCH }
 
     init {
+        accessibilityManager?.addTouchExplorationStateChangeListener(touchExplorationListener)
+        typingRows.touchResolver = ::resolveSmartKeyTouch
+        typingRows.onPointerTargetDown = { target, snapped ->
+            pendingSnappedTarget = if (snapped) target else null
+        }
+        typingRows.onPointerTargetDone = { target ->
+            if (pendingSnappedTarget === target) pendingSnappedTarget = null
+        }
         // Build the swipe index off the main thread, before the first swipe.
         if (prefs.swipeTyping) swipeWorker.execute { runCatching { swipeDecoder() } }
         settingsBtn.setOnClickListener {
@@ -234,12 +272,16 @@ class KeyboardController(
         rebuildKeys()
         refreshReadyStatus()
         refreshSuggestions()
+        scheduleNextLetterModelBuild()
     }
 
     fun onStartInput() {
         keyboardHidden = false
+        touchExplorationEnabled = accessibilityManager?.isTouchExplorationEnabled == true
         autoCapCancelled = false
         lastSwipeWord = null
+        pendingSnappedTarget = null
+        snapRecovery.reset()
         // A field can turn into a password field in place (restartInput): stop
         // listening. What was said so far is transcribed and, since the field
         // changed, copied to the clipboard instead of typed.
@@ -260,6 +302,10 @@ class KeyboardController(
     /** The keyboard was hidden; the field may still be the one in front. */
     fun onFinishInputView() {
         keyboardHidden = true
+        typingRows.resetActivePointers()
+        smartKeyViews.fill(null)
+        pendingSnappedTarget = null
+        snapRecovery.reset()
         // The field is going away: a swipe still decoding is dropped, not typed elsewhere.
         pendingSwipe = null
         dropSwipe()
@@ -295,6 +341,14 @@ class KeyboardController(
     }
 
     fun destroy() {
+        typingRows.resetActivePointers()
+        typingRows.touchResolver = null
+        typingRows.onPointerTargetDown = null
+        typingRows.onPointerTargetDone = null
+        smartKeyViews.fill(null)
+        pendingSnappedTarget = null
+        snapRecovery.reset()
+        accessibilityManager?.removeTouchExplorationStateChangeListener(touchExplorationListener)
         swipeWorker.shutdownNow()
         deleteJob?.let { mainHandler.removeCallbacks(it) }
         mainHandler.removeCallbacks(releaseIdleModel)
@@ -315,6 +369,7 @@ class KeyboardController(
      * [refreshLabels]: false while the text at the new cursor is still being read; [onTextLoaded] follows.
      */
     fun onSelectionChanged(selStart: Int, selEnd: Int, refreshLabels: Boolean = true) {
+        if (!refreshLabels || selStart != selEnd) snapRecovery.reset()
         if (lastSwipeWord != null) {
             if (swipeCursor == -1) {
                 // Waiting for the editor to report the cursor after the word. A swap
@@ -435,6 +490,7 @@ class KeyboardController(
         val layout = if (emojiSearchActive) KeyboardLayout.emojiSearch else KeyboardLayout.rowsFor(mode)
         rows[0].visibility = View.GONE
         val hideTypingRows = panel != Panel.NONE && !emojiSearchActive
+        typingRows.visibility = if (hideTypingRows) View.GONE else View.VISIBLE
         for (i in 1..3) {
             rows[i].visibility = if (hideTypingRows) View.GONE else View.VISIBLE
         }
@@ -448,6 +504,9 @@ class KeyboardController(
         // Ask the app for the text once, not once per key: each ask is a
         // blocking call that the app answers on its UI thread.
         val uppercase = shouldUppercase()
+        typingRows.resetActivePointers()
+        pendingSnappedTarget = null
+        smartKeyViews.fill(null)
         rows.forEachIndexed { index, row ->
             row.removeAllViews()
             val keys = mapped.getOrNull(index) ?: return@forEachIndexed
@@ -584,7 +643,7 @@ class KeyboardController(
 
     private fun displayLabel(key: KeyDef, uppercase: Boolean): String {
         return when (key.type) {
-            KeyType.CHAR -> if (uppercase) key.shiftLabel.ifEmpty { key.label.uppercase() } else key.label
+            KeyType.CHAR -> if (uppercase) key.shiftLabel.ifEmpty { key.label.uppercase(Locale.ROOT) } else key.label
             KeyType.SPACE -> "space"
             KeyType.SHIFT -> when (shiftState) {
                 ShiftState.LOCKED -> "⇪"
@@ -716,6 +775,7 @@ class KeyboardController(
         ic.deleteSurroundingText(space.typed.length, 0)
         if (space.replaced.isNotEmpty()) ic.commitText(space.replaced, 1)
         ic.endBatchEdit()
+        snapRecovery.reset()
         lastSwipeWord = space.swipeWord
         swipeAlternatives = space.swipeWords
         autoCapCancelled = space.autoCapCancelled
@@ -740,12 +800,21 @@ class KeyboardController(
     /** [uppercase]: the case already read for this press, so it is not read twice. */
     private fun onKey(key: KeyDef, uppercase: Boolean? = null) {
         beforeEdit()
-        if (routeEmojiSearchKey(key)) return
-        val ic = inputConnectionProvider() ?: return
+        val wasSnapped = pendingSnappedTarget != null
+        pendingSnappedTarget = null
+        if (routeEmojiSearchKey(key)) {
+            snapRecovery.reset()
+            return
+        }
+        val ic = inputConnectionProvider() ?: run {
+            snapRecovery.reset()
+            return
+        }
+        if (key.type != KeyType.CHAR) snapRecovery.reset()
         when (key.type) {
             KeyType.CHAR -> {
                 val text = if (uppercase ?: shouldUppercase()) {
-                    key.shiftLabel.ifEmpty { key.label.uppercase() }
+                    key.shiftLabel.ifEmpty { key.label.uppercase(Locale.ROOT) }
                 } else {
                     key.label
                 }
@@ -753,6 +822,7 @@ class KeyboardController(
                 val committed = if (text.first().isLetterOrDigit() && swipedWordBeforeCursor()) " $text" else text
                 lastSwipeWord = null
                 commitTyped(committed)
+                if (wasSnapped) snapRecovery.recordSnap(committed) else snapRecovery.clearLastSnap()
                 lastCharCommitLength = committed.length
                 if (shiftState == ShiftState.ONCE) {
                     shiftState = ShiftState.OFF
@@ -856,6 +926,7 @@ class KeyboardController(
     }
 
     private fun commitSpace() {
+        snapRecovery.reset()
         val ic = inputConnectionProvider() ?: return
         val now = System.currentTimeMillis()
         val before = ic.getTextBeforeCursor(CURRENT_WORD_CONTEXT_LENGTH, 0)?.toString() ?: ""
@@ -1004,6 +1075,7 @@ class KeyboardController(
             v.isPressed = false
             activePopup?.dismiss()
             lastSwipeWord = null
+            snapRecovery.reset()
             lastLetterDownAt = 0L
             inputConnectionProvider()?.deleteSurroundingText(s.typedOnDown, 0)
             swipeTrail.setBounds(0, 0, root.width, root.height)
@@ -1104,7 +1176,7 @@ class KeyboardController(
         val ic = inputConnectionProvider() ?: return
         val cased = words.map { word ->
             when {
-                shiftState == ShiftState.LOCKED -> word.uppercase()
+                shiftState == ShiftState.LOCKED -> word.uppercase(Locale.ROOT)
                 uppercase -> word.replaceFirstChar { it.uppercaseChar() }
                 else -> word
             }
@@ -1117,6 +1189,7 @@ class KeyboardController(
         }
         ic.commitText(cased[0], 1)
         ic.endBatchEdit()
+        snapRecovery.reset()
         if (shiftState == ShiftState.ONCE) {
             shiftState = ShiftState.OFF
             refreshKeyLabels()
@@ -1133,18 +1206,216 @@ class KeyboardController(
         return before.endsWith(word)
     }
 
-    @Synchronized
+    private fun smartTargetsAllowed(): Boolean =
+        mode == KeyboardLayout.Mode.LETTERS &&
+            panel == Panel.NONE &&
+            !isEmojiSearchActive() &&
+            !isListening &&
+            !isTranscribing &&
+            !keyboardHidden &&
+            fieldVariation() == FieldVariation.NORMAL &&
+            !isPasswordField() &&
+            !isPrivate() &&
+            suggestionsAllowed() &&
+            shiftState != ShiftState.LOCKED &&
+            activePopup == null &&
+            swipe?.touch?.isSwipe != true &&
+            !touchExplorationEnabled
+
+    private fun asciiLetterIndex(key: KeyDef): Int {
+        if (key.type != KeyType.CHAR || key.label.length != 1) return -1
+        val ch = key.label[0].lowercaseChar()
+        return if (ch in 'a'..'z') ch - 'a' else -1
+    }
+
+    private fun resolveSmartKeyTouch(x: Float, y: Float, pointerId: Int): TypingRowsLayout.Resolution? {
+        if (!smartTargetsAllowed()) return null
+        val row1 = rows[1]
+        val row2 = rows[2]
+        val row3 = rows[3]
+        if (row1.visibility != View.VISIBLE || row2.visibility != View.VISIBLE || row3.visibility != View.VISIBLE) {
+            return null
+        }
+
+        var inGap = false
+        val targetRowIdx = when {
+            y >= row1.top && y < row1.bottom -> 1
+            y >= row2.top && y < row2.bottom -> 2
+            y >= row3.top && y < row3.bottom -> 3
+            y >= row1.bottom && y < row2.top -> {
+                inGap = true
+                if (y - row1.bottom < row2.top - y) 1 else 2
+            }
+            y >= row2.bottom && y < row3.top -> {
+                inGap = true
+                if (y - row2.bottom < row3.top - y) 2 else 3
+            }
+            else -> return null
+        }
+
+        val targetRow = rows[targetRowIdx]
+        var physView: View? = null
+        var physKey: KeyDef? = null
+        val targetRowLeft = targetRow.left.toFloat()
+        for (i in 0 until targetRow.childCount) {
+            val child = targetRow.getChildAt(i)
+            if (child.visibility != View.VISIBLE || child.width <= 0 || child.height <= 0) continue
+            if (x >= targetRowLeft + child.left && x < targetRowLeft + child.right) {
+                physView = child
+                physKey = child.tag as? KeyDef
+                break
+            }
+        }
+        val resolvedPhysView = physView ?: return null
+        val resolvedPhysKey = physKey ?: return null
+        if (asciiLetterIndex(resolvedPhysKey) < 0) return null
+
+        val model = nextLetterModelOrNull() ?: return null
+        if (snapRecovery.consumeSuppression()) {
+            return TypingRowsLayout.Resolution(resolvedPhysView, snapped = false)
+        }
+
+        beforeEdit()
+        val swipedWord = lastSwipeWord
+        val before = peekBeforeCursor(maxOf(CURRENT_WORD_CONTEXT_LENGTH, (swipedWord?.length ?: 0) + 1))
+            ?: return null
+        if (!swipedWord.isNullOrEmpty() && before.endsWith(swipedWord)) return null
+        val prefix = TypingRules.currentWord(before)
+        if (prefix.length < DynamicHitTarget.DEFAULT_CONFIG.minPrefixLength) return null
+
+        var count = 0
+        var physicalIdx = -1
+        for (rowIdx in 1..3) {
+            val row = rows[rowIdx]
+            if (row.visibility != View.VISIBLE || row.width <= 0 || row.height <= 0) continue
+            val rowLeft = row.left.toFloat()
+            val rowTop = row.top.toFloat()
+            for (i in 0 until row.childCount) {
+                val child = row.getChildAt(i)
+                if (child.visibility != View.VISIBLE || child.width <= 0 || child.height <= 0) continue
+                val key = child.tag as? KeyDef ?: continue
+                val letterIdx = asciiLetterIndex(key)
+                if (letterIdx < 0) continue
+                if (count >= DynamicHitTarget.LETTER_COUNT) break
+                val left = rowLeft + child.left
+                val right = rowLeft + child.right
+                val top = rowTop + child.top
+                val bottom = rowTop + child.bottom
+                val existing = smartKeyBoxes[count]
+                if (existing.letterIndex != letterIdx ||
+                    existing.row != rowIdx ||
+                    existing.left != left ||
+                    existing.right != right ||
+                    existing.top != top ||
+                    existing.bottom != bottom
+                ) {
+                    smartKeyBoxes[count] = DynamicHitTarget.KeyBox(letterIdx, rowIdx, left, right, top, bottom)
+                }
+                smartKeyViews[count] = child
+                if (child === resolvedPhysView) physicalIdx = count
+                count++
+            }
+        }
+        if (physicalIdx < 0) return null
+
+        val hasContext = model.fillDistribution(
+            prefix = prefix,
+            out = smartProbs,
+            learned = unigramStore.snapshot(),
+            allowOffensive = !prefs.blockOffensive,
+        )
+        if (!hasContext) return null
+
+        val resolvedIdx = DynamicHitTarget.pickKeyIndex(
+            x = x,
+            y = y,
+            boxes = smartKeyBoxes,
+            boxCount = count,
+            physicalIdx = physicalIdx,
+            probs = smartProbs,
+            hasContext = true,
+            prefixLength = prefix.length,
+            config = DynamicHitTarget.DEFAULT_CONFIG,
+        )
+        return when {
+            resolvedIdx != physicalIdx -> {
+                val target = smartKeyViews[resolvedIdx] ?: return null
+                TypingRowsLayout.Resolution(target, snapped = true)
+            }
+            inGap -> TypingRowsLayout.Resolution(resolvedPhysView, snapped = false)
+            else -> null
+        }
+    }
+
+    private fun loadAssetLines(path: String, skipComments: Boolean = true): List<String> = try {
+        context.assets.open(path).bufferedReader().use { reader ->
+            reader.readLines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && (!skipComments || !it.startsWith("#")) }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun sharedWordlist(): List<String> {
+        cachedWordlist?.let { return it }
+        synchronized(wordlistLock) {
+            cachedWordlist?.let { return it }
+            return loadAssetLines("dictionary/en.txt", skipComments = true).also {
+                cachedWordlist = it
+            }
+        }
+    }
+
+    private fun sharedOffensive(): Set<String> {
+        cachedOffensive?.let { return it }
+        synchronized(offensiveLock) {
+            cachedOffensive?.let { return it }
+            return loadAssetLines("dictionary/en_offensive.txt", skipComments = true).toSet().also {
+                cachedOffensive = it
+            }
+        }
+    }
+
+    private fun nextLetterModelOrNull(): NextLetterModel? {
+        nextLetterModel?.let { return it }
+        scheduleNextLetterModelBuild()
+        return null
+    }
+
+    private fun scheduleNextLetterModelBuild() {
+        if (nextLetterModel != null || suggestWorker.isShutdown) return
+        if (!nextLetterLoading.compareAndSet(false, true)) return
+        try {
+            suggestWorker.execute {
+                try {
+                    if (nextLetterModel == null) {
+                        synchronized(nextLetterLock) {
+                            if (nextLetterModel == null) {
+                                nextLetterModel = NextLetterModel(sharedWordlist(), sharedOffensive())
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Leave null; dynamic hit targets fall back to stock hit boxes.
+                } finally {
+                    nextLetterLoading.set(false)
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            nextLetterLoading.set(false)
+        }
+    }
+
     private fun swipeDecoder(): SwipeDecoder {
         swipeDecoder?.let { return it }
-        fun lines(path: String) = try {
-            context.assets.open(path).bufferedReader().readLines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-        } catch (_: Exception) {
-            emptyList()
+        synchronized(swipeDecoderLock) {
+            swipeDecoder?.let { return it }
+            return SwipeDecoder(
+                sharedWordlist(),
+                loadAssetLines("dictionary/swipe_blocklist.txt", skipComments = true).toSet(),
+            ).also { swipeDecoder = it }
         }
-        return SwipeDecoder(lines("dictionary/en.txt"), lines("dictionary/swipe_blocklist.txt").toSet())
-            .also { swipeDecoder = it }
     }
 
     private fun bindKeyWithPopup(view: View, key: KeyDef) {
@@ -1184,7 +1455,7 @@ class KeyboardController(
                         highlighted = highlightPopup(event.rawX)
                     } else if (swipeMove(v, event)) {
                         v.removeCallbacks(longPressRunnable)
-                    } else if (hasSlid(v) || !KeyTouch.insideView(event.x, event.y, v.width, v.height)) {
+                    } else if (hasSlid(v) || (!typingRows.isSnapped(v) && !KeyTouch.insideView(event.x, event.y, v.width, v.height))) {
                         v.removeCallbacks(longPressRunnable)
                     }
                     true
@@ -1326,6 +1597,7 @@ class KeyboardController(
     }
 
     private fun commitPopupText(text: String) {
+        snapRecovery.reset()
         inputConnectionProvider()?.commitText(text, 1)
         if (!isPrivate() && text.any { Character.getType(it) == Character.OTHER_SYMBOL.toInt() }) {
             rememberEmoji(text)
@@ -1343,22 +1615,26 @@ class KeyboardController(
         val ic = inputConnectionProvider() ?: return
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
+            snapRecovery.reset()
             ic.commitText("", 1)
         } else {
             val swiped = lastSwipeWord
             lastSwipeWord = null
             if (swiped != null && swipedWordBeforeCursor(swiped)) {
+                snapRecovery.reset()
                 // Backspace right after a swipe deletes the whole word.
                 ic.deleteSurroundingText(swiped.length, 0)
                 return
             }
             val before = ic.getTextBeforeCursor(32, 0)?.toString().orEmpty()
+            snapRecovery.onBackspace(before)
             val n = TypingRules.previousGraphemeLength(before).coerceAtLeast(1)
             ic.deleteSurroundingText(n, 0)
         }
     }
 
     private fun deleteWord() {
+        snapRecovery.onDeleteWord()
         val ic = inputConnectionProvider() ?: return
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
@@ -1512,7 +1788,10 @@ class KeyboardController(
         val ic = inputConnectionProvider() ?: return
         val trimmed = text.trim()
         if (trimmed.isEmpty()) {
-            if (final && livePhraseStart != null) ic.commitText("", 1)
+            if (final && livePhraseStart != null) {
+                snapRecovery.reset()
+                ic.commitText("", 1)
+            }
             livePhraseStart = null
             return
         }
@@ -1524,6 +1803,7 @@ class KeyboardController(
         var out = if (prefs.sentenceCaps) TypingRules.matchDictationCase(trimmed, before, fieldVariation()) else trimmed
         val last = before.lastOrNull()
         if (prefs.autoSpace && last != null && !last.isWhitespace()) out = " $out"
+        snapRecovery.reset()
         if (final) {
             ic.commitText(out, 1)
             livePhraseStart = null
@@ -1649,6 +1929,7 @@ class KeyboardController(
             }
         }
         ic.commitText(out, 1)
+        snapRecovery.reset()
         if (mayLearn()) {
             out.split(Regex("\\W+")).forEach { unigramStore.learn(it) }
         }
@@ -1701,25 +1982,12 @@ class KeyboardController(
         }
     }
 
-    @Synchronized
     private fun engine(): SuggestionEngine {
         suggestionEngine?.let { return it }
-        val words = try {
-            context.assets.open("dictionary/en.txt").bufferedReader().readLines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-        } catch (_: Exception) {
-            emptyList()
+        synchronized(suggestionEngineLock) {
+            suggestionEngine?.let { return it }
+            return SuggestionEngine(sharedWordlist(), sharedOffensive()).also { suggestionEngine = it }
         }
-        val offensive = try {
-            context.assets.open("dictionary/en_offensive.txt").bufferedReader().readLines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .toSet()
-        } catch (_: Exception) {
-            emptySet()
-        }
-        return SuggestionEngine(words, offensive).also { suggestionEngine = it }
     }
 
     private fun currentWord(before: String): String = TypingRules.currentWord(before)
@@ -1820,6 +2088,7 @@ class KeyboardController(
     private fun applySuggestion(item: SuggestionItem) {
         beforeEdit()
         val ic = inputConnectionProvider() ?: return
+        snapRecovery.reset()
         when (item) {
             is SuggestionItem.Word -> {
                 val prefix = currentWord(
@@ -1886,16 +2155,18 @@ class KeyboardController(
         panelHost.layoutParams = panelHost.layoutParams.apply { this.height = height }
     }
 
-    @Synchronized
     private fun catalog(): EmojiCatalog {
         emojiCatalog?.let { return it }
-        val parsed = try {
-            context.assets.open("emoji/catalog.json").bufferedReader().use { EmojiCatalog.parse(it.readText()) }
-        } catch (_: Exception) {
-            EmojiCatalog(EmojiCatalog.DEFAULT_GROUPS, emptyList())
+        synchronized(catalogLock) {
+            emojiCatalog?.let { return it }
+            val parsed = try {
+                context.assets.open("emoji/catalog.json").bufferedReader().use { EmojiCatalog.parse(it.readText()) }
+            } catch (_: Exception) {
+                EmojiCatalog(EmojiCatalog.DEFAULT_GROUPS, emptyList())
+            }
+            emojiCatalog = parsed
+            return parsed
         }
-        emojiCatalog = parsed
-        return parsed
     }
 
     private fun rememberEmoji(emoji: String) {
@@ -2011,6 +2282,7 @@ class KeyboardController(
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     setOnClickListener {
+                        snapRecovery.reset()
                         inputConnectionProvider()?.commitText(item.text, 1)
                     }
                 }

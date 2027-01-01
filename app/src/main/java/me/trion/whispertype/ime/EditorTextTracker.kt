@@ -86,6 +86,17 @@ class EditorTextTracker(private val onTextLoaded: () -> Unit) {
         return false
     }
 
+    /**
+     * Non-blocking read of the last [n] characters before the cursor from the
+     * local copy only. Never calls the app's InputConnection; returns null when
+     * tracking is disabled (password/RAW fields), hidden, [n] <= 0, or the copy
+     * is unknown/stale.
+     */
+    fun peekBeforeCursor(n: Int): String? {
+        if (!enabled || hidden || n <= 0) return null
+        return text.before(n)
+    }
+
     fun destroy() {
         onFinishInput()
         reader.shutdownNow()

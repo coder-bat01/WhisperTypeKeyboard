@@ -1,5 +1,7 @@
 package me.trion.whispertype.ime
 
+import java.util.Locale
+
 /**
  * Prefix completions from a frequency-ordered word list plus learned words.
  *
@@ -33,7 +35,7 @@ class SuggestionEngine(wordlist: List<String>, private val offensive: Set<String
         wordlist.forEachIndexed { rank, raw ->
             val word = raw.trim()
             if (word.isEmpty()) return@forEachIndexed
-            val key = word.lowercase()
+            val key = word.lowercase(Locale.ROOT)
             if (key !in bestForm) bestForm[key] = word to rank
         }
         keys = bestForm.keys.toTypedArray().also { it.sort() }
@@ -65,7 +67,7 @@ class SuggestionEngine(wordlist: List<String>, private val offensive: Set<String
         allowOffensive: Boolean = false,
     ): List<String> {
         if (prefix.isBlank() || limit <= 0) return emptyList()
-        val needle = prefix.lowercase()
+        val needle = prefix.lowercase(Locale.ROOT)
 
         val candidates = HashMap<String, Candidate>()
         fun consider(i: Int) {
@@ -107,7 +109,7 @@ class SuggestionEngine(wordlist: List<String>, private val offensive: Set<String
         val allCaps = keepCase && prefix.length > 1 && prefix.all { !it.isLetter() || it.isUpperCase() }
         return best.map { c ->
             when {
-                allCaps -> c.text.uppercase()
+                allCaps -> c.text.uppercase(Locale.ROOT)
                 keepCase -> c.text.replaceFirstChar { it.uppercaseChar() }
                 else -> c.text
             }
@@ -120,7 +122,7 @@ class SuggestionEngine(wordlist: List<String>, private val offensive: Set<String
     private val order = compareByDescending<Candidate> { it.exact }
         .thenByDescending { it.count }
         .thenBy { it.rank }
-        .thenBy { it.text.lowercase() }
+        .thenBy { it.text.lowercase(Locale.ROOT) }
 
     private fun indexOf(key: String): Int {
         val i = lowerBound(key)

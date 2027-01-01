@@ -77,4 +77,63 @@ class EditorTextTrackerTest {
         onKeyboardShown()
         assertEquals("Hello there", read(field))
     }
+
+    @Test
+    fun peekBeforeCursorReturnsCachedSuffixWithoutReadingField() = withTracker { field ->
+        val before = field.reads
+        assertEquals("llo", peekBeforeCursor(3))
+        assertEquals("Hello", peekBeforeCursor(64))
+        assertEquals(before, field.reads)
+    }
+
+    @Test
+    fun peekBeforeCursorReturnsNullWhenCacheIsUnknownWithoutReadingField() = withTracker { field ->
+        val before = field.reads
+        onSelectionChanged(0, 0)
+        assertNull(peekBeforeCursor(4))
+        assertEquals(before, field.reads)
+    }
+
+    @Test
+    fun peekBeforeCursorReturnsNullForPasswordAndRawFieldsWithoutReadingField() {
+        val disabledTypes = listOf(
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_NULL,
+        )
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            for (type in disabledTypes) {
+                val field = FakeField("secret")
+                val disabledInfo = EditorInfo().apply {
+                    inputType = type
+                    initialSelStart = 6
+                    initialSelEnd = 6
+                }
+                val tracker = EditorTextTracker {}
+                tracker.onStartInput(disabledInfo, field)
+                tracker.onKeyboardShown()
+                try {
+                    assertNull(tracker.peekBeforeCursor(4))
+                    assertEquals(0, field.reads)
+                } finally {
+                    tracker.destroy()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun peekBeforeCursorReturnsNullWhileHidden() = withTracker { field ->
+        val before = field.reads
+        onKeyboardHidden()
+        assertNull(peekBeforeCursor(4))
+        assertEquals(before, field.reads)
+    }
+
+    @Test
+    fun peekBeforeCursorReturnsNullForNonPositiveLength() = withTracker { field ->
+        val before = field.reads
+        assertNull(peekBeforeCursor(0))
+        assertNull(peekBeforeCursor(-1))
+        assertEquals(before, field.reads)
+    }
 }

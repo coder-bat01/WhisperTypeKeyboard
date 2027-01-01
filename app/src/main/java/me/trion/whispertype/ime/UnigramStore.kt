@@ -1,6 +1,7 @@
 package me.trion.whispertype.ime
 
 import java.io.File
+import java.util.Locale
 
 /**
  * Learned word counts. Read on every keystroke (suggestions) and updated on
@@ -22,7 +23,7 @@ class UnigramStore(private val file: File) {
     fun snapshot(): Map<String, Int> = state.current()
 
     fun learn(word: String): Map<String, Int> {
-        val normalized = word.lowercase()
+        val normalized = word.lowercase(Locale.ROOT)
         if (normalized.length < 2 || normalized.any { !it.isLetter() }) return state.current()
         return state.update { current ->
             val next = HashMap(current)

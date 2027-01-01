@@ -127,32 +127,39 @@
         android:paddingHorizontal="3dp"
         android:visibility="gone" />
 
-    <LinearLayout
-        android:id="@+id/row1"
-        android:baselineAligned="false"
+    <me.trion.whispertype.ime.TypingRowsLayout
+        android:id="@+id/typing_rows"
         android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:layout_marginBottom="6dp"
-        android:orientation="horizontal"
-        android:paddingHorizontal="3dp" />
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
 
-    <LinearLayout
-        android:id="@+id/row2"
-        android:baselineAligned="false"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:layout_marginBottom="6dp"
-        android:orientation="horizontal"
-        android:paddingHorizontal="3dp" />
+        <LinearLayout
+            android:id="@+id/row1"
+            android:baselineAligned="false"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginBottom="6dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="3dp" />
 
-    <LinearLayout
-        android:id="@+id/row3"
-        android:baselineAligned="false"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:layout_marginBottom="6dp"
-        android:orientation="horizontal"
-        android:paddingHorizontal="3dp" />
+        <LinearLayout
+            android:id="@+id/row2"
+            android:baselineAligned="false"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginBottom="6dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="3dp" />
+
+        <LinearLayout
+            android:id="@+id/row3"
+            android:baselineAligned="false"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginBottom="6dp"
+            android:orientation="horizontal"
+            android:paddingHorizontal="3dp" />
+    </me.trion.whispertype.ime.TypingRowsLayout>
 
     <LinearLayout
         android:id="@+id/row4"

@@ -5,6 +5,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.Locale
 
 class SuggestionEngineTest {
 
@@ -72,6 +73,28 @@ class SuggestionEngineTest {
         assertEquals(listOf("assist", "assume", "asset"), e.suggest("ass", emptyMap()))
         assertEquals("ass", e.suggest("as", mapOf("ass" to 1)).first())
         assertEquals("ass", e.suggest("as", emptyMap(), allowOffensive = true).first())
+    }
+
+    @Test
+    fun `turkish locale preserves ascii case folding and lookups`() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale("tr", "TR"))
+        try {
+            val e = SuggestionEngine(listOf("I", "I'm", "Internet", "tim", "TIM"))
+            assertEquals(listOf("I", "I'm", "Internet"), e.suggest("i", emptyMap()))
+            assertEquals(listOf("I", "I'm", "Internet"), e.suggest("I", emptyMap()))
+            assertEquals(listOf("I'm"), e.suggest("i'm", emptyMap()))
+            assertEquals(listOf("I'm"), e.suggest("I'm", emptyMap()))
+            assertEquals(listOf("Internet"), e.suggest("in", emptyMap()))
+            assertEquals(listOf("Internet"), e.suggest("internet", emptyMap()))
+            assertEquals(listOf("Internet"), e.suggest("Internet", emptyMap()))
+            assertEquals(listOf("Internet"), e.suggest("in", mapOf("internet" to 3)))
+            assertEquals(listOf("TIM"), e.suggest("TIM", emptyMap()))
+            assertEquals(listOf("tim"), e.suggest("tim", emptyMap()))
+            assertEquals(listOf("tim"), e.suggest("tim", emptyMap(), limit = 5))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test
@@ -147,5 +170,30 @@ class UnigramStoreTest {
         assertEquals(UnigramStore.MAX_ENTRIES, after.size)
         assertFalse(after.containsKey("aaaa"))
         assertEquals(1, after["freshword"])
+    }
+
+    @Test
+    fun `turkish locale normalizes learned words with root locale`() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale("tr", "TR"))
+        try {
+            val s = store()
+            s.learn("I")
+            s.learn("I'm")
+            s.learn("Internet")
+            s.learn("internet")
+            s.learn("TIM")
+            s.learn("tim")
+            val counts = s.snapshot()
+            assertEquals(2, counts["internet"])
+            assertEquals(2, counts["tim"])
+            assertFalse(counts.containsKey("\u0131nternet"))
+            assertFalse(counts.containsKey("\u0131"))
+            assertFalse(counts.containsKey("i"))
+            assertFalse(counts.containsKey("\u0131'm"))
+            assertFalse(counts.containsKey("i'm"))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 }

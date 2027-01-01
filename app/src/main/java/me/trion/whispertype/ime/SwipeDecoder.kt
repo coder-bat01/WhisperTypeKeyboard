@@ -1,5 +1,6 @@
 package me.trion.whispertype.ime
 
+import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -102,7 +103,7 @@ class SwipeDecoder(
         val list = ArrayList<Word>()
         wordlist.forEachIndexed { rank, raw ->
             val word = raw.trim()
-            val key = word.lowercase()
+            val key = word.lowercase(Locale.ROOT)
             val keys = keysFor(key) ?: return@forEachIndexed
             if (seen.add(key)) list.add(Word(word, key, keys, rank))
         }

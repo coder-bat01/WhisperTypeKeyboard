@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Locale
 import kotlin.random.Random
 
 class SwipeDecoderTest {
@@ -203,6 +204,30 @@ class SwipeDecoderTest {
     fun `accented and repeated letters map to their base keys`() {
         assertEquals(listOf<Byte>(2, 0, 5, 4), SwipeDecoder.keysFor("café")!!.toList())
         assertEquals(listOf<Byte>(1, 14, 10), SwipeDecoder.keysFor("book")!!.toList())
+    }
+
+    @Test
+    fun `turkish locale normalizes and matches words with root locale`() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale("tr", "TR"))
+        try {
+            assertEquals(listOf<Byte>(8), SwipeDecoder.keysFor("I")!!.toList())
+            val d = SwipeDecoder(
+                listOf("I", "I'm", "Internet", "TIM"),
+                offensive = setOf("i'm"),
+            )
+            val (imX, imY) = swipe("im", Random(1), offset = 0f)
+            assertTrue(d.decode(imX, imY, imX.size, keys).isEmpty())
+            assertEquals("I'm", d.decode(imX, imY, imX.size, keys, learned = mapOf("i'm" to 1)).firstOrNull())
+
+            val (netX, netY) = swipe("internet", Random(1), offset = 0f)
+            assertEquals(listOf("Internet"), d.decode(netX, netY, netX.size, keys, learned = mapOf("internet" to 3)))
+
+            val (timX, timY) = swipe("tim", Random(1), offset = 0f)
+            assertEquals("TIM", d.decode(timX, timY, timX.size, keys).firstOrNull())
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 }
 
