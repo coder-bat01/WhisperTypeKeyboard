@@ -75,4 +75,100 @@ class KeyboardLayoutTest {
         assertEquals("<", KeyPopupCatalog.popupsFor("(").first())
         assertEquals(">", KeyPopupCatalog.popupsFor(")").first())
     }
+
+    @Test
+    fun `standard letters rows sum to 10 units with top-row digit hints`() {
+        val rows = KeyboardLayout.rowsFor(KeyboardLayout.Mode.LETTERS, KeyboardLayoutPreset.STANDARD)
+        assertEquals(4, rows.size)
+        assertEquals(10.0, rows[0].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(9.0, rows[1].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(0.05f, KeyboardMetrics.STANDARD.row2SideInsetFraction, 0.0001f)
+        assertEquals(10.0, rows[2].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(10.0, rows[3].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+            rows[0].map { it.hint },
+        )
+        assertTrue(KeyboardLayout.letters[0].all { it.hint.isEmpty() })
+    }
+
+    @Test
+    fun `standard bottom rows omit mic and sum to 10 units`() {
+        val modes = listOf(
+            KeyboardLayout.Mode.LETTERS,
+            KeyboardLayout.Mode.NUMBERS,
+            KeyboardLayout.Mode.SYMBOLS,
+            KeyboardLayout.Mode.EMOJI,
+        )
+        modes.forEach { mode ->
+            val bottom = KeyboardLayout.rowsFor(mode, KeyboardLayoutPreset.STANDARD).last()
+            assertTrue("$mode should not have MIC on row4", bottom.none { it.type == KeyType.MIC })
+            assertTrue("$mode should not have globe", bottom.none { it.label == "🌐" })
+            assertTrue("$mode should keep SPACE", bottom.any { it.type == KeyType.SPACE })
+            assertTrue("$mode should keep ENTER", bottom.any { it.type == KeyType.ENTER })
+            assertEquals("$mode bottom row sum", 10.0, bottom.sumOf { it.weight.toDouble() }, 0.001)
+        }
+    }
+
+    @Test
+    fun `standard emoji search keeps mode emoji and offsets row3 cleanly`() {
+        val rows = KeyboardLayout.emojiSearchRows(KeyboardLayoutPreset.STANDARD)
+        assertEquals(4, rows.size)
+        assertEquals(10.0, rows[0].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(9.0, rows[1].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(0.15f, KeyboardMetrics.STANDARD.emojiSearchLeftInsetFraction, 0.0001f)
+        assertEquals(8.5, rows[2].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(10.0, rows[3].sumOf { it.weight.toDouble() }, 0.001)
+
+        val bottom = rows.last()
+        assertTrue(bottom.any { it.type == KeyType.MODE_ABC })
+        assertTrue(bottom.any { it.type == KeyType.MODE_EMOJI })
+        assertTrue(bottom.any { it.type == KeyType.SPACE })
+
+        val queryKeys = rows.flatten().filter { it.type == KeyType.CHAR || it.type == KeyType.SPACE }
+        assertTrue(queryKeys.isNotEmpty())
+        assertTrue(queryKeys.all { it.popupLabels.isEmpty() && it.hint.isEmpty() })
+    }
+
+    @Test
+    fun `standard symbols row3 uses safe weights and keeps angle brackets`() {
+        val rows = KeyboardLayout.rowsFor(KeyboardLayout.Mode.SYMBOLS, KeyboardLayoutPreset.STANDARD)
+        val row3 = rows[2]
+        assertEquals(1.25f, row3.first { it.type == KeyType.MODE_123 }.weight, 0.0001f)
+        assertEquals(1.25f, row3.first { it.type == KeyType.BACKSPACE }.weight, 0.0001f)
+        assertEquals(9, row3.count { it.type == KeyType.CHAR })
+        assertEquals(11.5, row3.sumOf { it.weight.toDouble() }, 0.001)
+
+        val labels = rows.flatten().map { it.label }
+        assertTrue("<" in labels)
+        assertTrue(">" in labels)
+        assertEquals(10.0, rows[3].sumOf { it.weight.toDouble() }, 0.001)
+    }
+
+    @Test
+    fun `standard numbers rows sum cleanly`() {
+        val rows = KeyboardLayout.rowsFor(KeyboardLayout.Mode.NUMBERS, KeyboardLayoutPreset.STANDARD)
+        assertEquals(10.0, rows[0].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(10.0, rows[1].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(10.0, rows[2].sumOf { it.weight.toDouble() }, 0.001)
+        assertEquals(10.0, rows[3].sumOf { it.weight.toDouble() }, 0.001)
+    }
+
+    @Test
+    fun `effective metrics cap heights on landscape and short screens`() {
+        assertEquals(
+            KeyboardMetrics.STANDARD,
+            KeyboardMetrics.effective(KeyboardLayoutPreset.STANDARD, isLandscape = false, screenHeightDp = 800),
+        )
+        val landscape = KeyboardMetrics.effective(
+            KeyboardLayoutPreset.STANDARD,
+            isLandscape = true,
+            screenHeightDp = 360,
+        )
+        assertTrue(landscape.rowHeightDp <= 38)
+        assertTrue(landscape.rowGapDp <= 4)
+        assertTrue(landscape.toolbarHeightDp <= 36)
+        assertTrue(landscape.searchPanelHeightDp <= 84)
+        assertEquals(3 * landscape.rowHeightDp + 3 * landscape.rowGapDp, landscape.browsePanelHeightDp)
+    }
 }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
 import me.trion.whispertype.ime.KeyHaptics
+import me.trion.whispertype.ime.KeyboardLayoutPreset
+import me.trion.whispertype.ime.KeyboardThemeMode
 import me.trion.whispertype.voice.ModelCatalog
 import me.trion.whispertype.voice.LanguagePolicy
 
@@ -70,6 +72,14 @@ class Prefs(context: Context) {
     var autofillSuggestions: Boolean
         get() = prefs.getBoolean(KEY_AUTOFILL_SUGGESTIONS, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTOFILL_SUGGESTIONS, value).apply()
+
+    var layoutPreset: KeyboardLayoutPreset
+        get() = parseLayoutPreset(prefs.getString(KEY_LAYOUT_PRESET, null))
+        set(value) = prefs.edit().putString(KEY_LAYOUT_PRESET, value.key).apply()
+
+    var themeMode: KeyboardThemeMode
+        get() = parseThemeMode(prefs.getString(KEY_THEME_MODE, null))
+        set(value) = prefs.edit().putString(KEY_THEME_MODE, value.key).apply()
 
     var autoSpace: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SPACE, true)
@@ -172,6 +182,8 @@ class Prefs(context: Context) {
         const val MIN_CLIPBOARD_DAYS = 1
         const val MAX_CLIPBOARD_DAYS = 365
         const val KEY_AUTOFILL_SUGGESTIONS = "autofill_suggestions"
+        const val KEY_LAYOUT_PRESET = "layout_preset"
+        const val KEY_THEME_MODE = "theme_mode"
 
         // Legacy key from the RTranslator pipeline; only referenced by migrate().
         private const val KEY_MODEL_SOURCE = "model_source"
@@ -192,3 +204,9 @@ internal fun clipboardMaxAgeMs(history: String, days: Int): Long? = when (histor
         days.coerceIn(Prefs.MIN_CLIPBOARD_DAYS, Prefs.MAX_CLIPBOARD_DAYS) * 24L * 3_600_000L
     else -> null
 }
+
+internal fun parseLayoutPreset(raw: String?): KeyboardLayoutPreset =
+    KeyboardLayoutPreset.values().firstOrNull { it.key == raw } ?: KeyboardLayoutPreset.CLASSIC
+
+internal fun parseThemeMode(raw: String?): KeyboardThemeMode =
+    KeyboardThemeMode.values().firstOrNull { it.key == raw } ?: KeyboardThemeMode.DARK

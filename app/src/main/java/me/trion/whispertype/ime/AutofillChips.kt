@@ -13,7 +13,6 @@ import androidx.autofill.inline.common.ImageViewStyle
 import androidx.autofill.inline.common.TextViewStyle
 import androidx.autofill.inline.common.ViewStyle
 import androidx.autofill.inline.v1.InlineSuggestionUi
-import androidx.core.content.ContextCompat
 import me.trion.whispertype.R
 
 /**
@@ -31,15 +30,18 @@ object AutofillChips {
     private const val MIN_WIDTH_DP = 48
     private const val MAX_SUGGESTIONS = 6
 
-    /** Chip colors come from [context]'s resources, so they follow light/dark. */
+    /** Chip colors come from [palette]; already-rendered remote chips update on the next request. */
     @SuppressLint("RestrictedApi")
-    fun request(context: Context): InlineSuggestionsRequest {
+    fun request(
+        context: Context,
+        palette: KeyboardPalette = KeyboardPalette.DARK,
+    ): InlineSuggestionsRequest {
         val metrics = context.resources.displayMetrics
         fun dp(v: Int) = (v * metrics.density).toInt()
-        val text = ContextCompat.getColor(context, R.color.key_text)
-        val secondary = ContextCompat.getColor(context, R.color.key_text_secondary)
+        val text = palette.onKey
+        val secondary = palette.onKeySecondary
         val chip = Icon.createWithResource(context, R.drawable.autofill_chip)
-            .setTint(ContextCompat.getColor(context, R.color.key_bg))
+            .setTint(palette.keyBg)
 
         val style = InlineSuggestionUi.newStyleBuilder()
             .setSingleIconChipStyle(

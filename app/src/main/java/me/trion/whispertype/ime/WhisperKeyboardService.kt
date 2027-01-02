@@ -4,10 +4,12 @@ import android.Manifest
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
 import android.util.Size
+import android.view.WindowManager
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import androidx.annotation.RequiresApi
@@ -16,6 +18,7 @@ import android.view.inputmethod.EditorInfo
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,6 +35,8 @@ class WhisperKeyboardService : InputMethodService() {
     /** The keyboard's own copy of the text before the cursor; reads are answered from it. */
     private val editorText = EditorTextTracker { controller?.onTextLoaded() }
     private var prefs: Prefs? = null
+    private var inputRoot: View? = null
+    private var isLandscape: Boolean = false
     private var clipboard: ClipboardManager? = null
     private lateinit var clipboardStore: ClipboardStore
 
@@ -42,6 +47,7 @@ class WhisperKeyboardService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         clipboardStore = ClipboardStore(File(filesDir, "clipboard.json"))
         deleteOrphanedRecordings()
         clipboard = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
@@ -61,6 +67,24 @@ class WhisperKeyboardService : InputMethodService() {
     /** Bumped per autofill response; chips inflated for an older one are dropped. */
     private var autofillResponse = 0
 
+    private fun resolvePalette(): KeyboardPalette =
+        KeyboardPaletteResolver.resolve(this, prefs?.themeMode ?: KeyboardThemeMode.DARK)
+
+    @Suppress("DEPRECATION")
+    private fun applyWindowTheme(palette: KeyboardPalette) {
+        val win = window?.window ?: return
+        win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        win.navigationBarColor = palette.keyboardBg
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            win.navigationBarDividerColor = palette.divider
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            win.isNavigationBarContrastEnforced = false
+        }
+        WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars =
+            palette.isLightNavBar
+    }
+
     /**
      * Android 11+: the autofill service (e.g. Bitwarden) asks how to show its
      * suggestions; answer with chips that fit our strip, unless turned off.
@@ -69,7 +93,7 @@ class WhisperKeyboardService : InputMethodService() {
     override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
         if (prefs?.autofillSuggestions == false) return null
         return try {
-            AutofillChips.request(this)
+            AutofillChips.request(this, resolvePalette())
         } catch (e: Exception) {
             android.util.Log.w("WhisperType", "Inline autofill request failed", e)
             null
@@ -106,8 +130,13 @@ class WhisperKeyboardService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
+        controller?.destroy()
+        controller = null
         val root = layoutInflater.inflate(R.layout.keyboard_view, null)
+        inputRoot = root
+        isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         applyNavBarInset(root)
+        applyWindowTheme(resolvePalette())
         controller = KeyboardController(
             context = this,
             root = root,
@@ -126,7 +155,11 @@ class WhisperKeyboardService : InputMethodService() {
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val navigation = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val gestures = insets.getInsets(WindowInsetsCompat.Type.systemGestures()).bottom
-            val bottomInset = NavBarInset.effectiveBottomInset(navigation, gestures)
+            val bottomInset = NavBarInset.effectiveBottomInset(
+                navigation,
+                gestures,
+                ignoreGestureWhenNavZero = isLandscape,
+            )
             v.setPadding(
                 v.paddingLeft,
                 v.paddingTop,
@@ -138,6 +171,14 @@ class WhisperKeyboardService : InputMethodService() {
         ViewCompat.requestApplyInsets(root)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        applyWindowTheme(resolvePalette())
+        controller?.onAppearanceChanged()
+        inputRoot?.let { ViewCompat.requestApplyInsets(it) }
+    }
+
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -147,9 +188,12 @@ class WhisperKeyboardService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        applyWindowTheme(resolvePalette())
         editorText.onKeyboardShown()
         capturePrimaryClip()
         controller?.onStartInput()
+        controller?.onAppearanceChanged()
         controller?.onClipboardChanged()
     }
 
@@ -186,6 +230,7 @@ class WhisperKeyboardService : InputMethodService() {
         clipboard?.removePrimaryClipChangedListener(clipListener)
         controller?.destroy()
         controller = null
+        inputRoot = null
         editorText.destroy()
         serviceScope.cancel()
         super.onDestroy()

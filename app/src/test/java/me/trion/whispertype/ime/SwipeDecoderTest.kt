@@ -204,6 +204,45 @@ class SwipeDecoderTest {
         assertEquals(listOf<Byte>(2, 0, 5, 4), SwipeDecoder.keysFor("café")!!.toList())
         assertEquals(listOf<Byte>(1, 14, 10), SwipeDecoder.keysFor("book")!!.toList())
     }
+
+    @Test
+    fun `classic unstaggered geometry decodes clean swipes`() {
+        val width = 1080f - 18f
+        val xs = FloatArray(26) { Float.NaN }
+        val ys = FloatArray(26) { Float.NaN }
+        fun row(letters: String, y: Float, before: Float, units: Float) = letters.forEachIndexed { i, c ->
+            xs[c - 'a'] = 9f + (before + i + 0.5f) * width / units
+            ys[c - 'a'] = y
+        }
+        row("qwertyuiop", 72f, 0f, 10f)
+        row("asdfghjkl", 234f, 0f, 9f)
+        row("zxcvbnm", 396f, 1.4f, 9.8f)
+        val classicKeys = SwipeDecoder.KeyGeometry(xs, ys, width / 10f)
+
+        for (word in listOf("hello", "the", "keyboard", "simple", "dinner", "would", "people", "information")) {
+            val k = SwipeDecoder.keysFor(word)!!
+            val outX = ArrayList<Float>()
+            val outY = ArrayList<Float>()
+            for (i in 0 until k.size - 1) {
+                val x0 = classicKeys.centerX[k[i].toInt()]
+                val y0 = classicKeys.centerY[k[i].toInt()]
+                val x1 = classicKeys.centerX[k[i + 1].toInt()]
+                val y1 = classicKeys.centerY[k[i + 1].toInt()]
+                val steps = maxOf(1, (kotlin.math.hypot(x1 - x0, y1 - y0) / 6f).toInt())
+                for (s in 0 until steps) {
+                    val t = s.toFloat() / steps
+                    outX.add(x0 + (x1 - x0) * t)
+                    outY.add(y0 + (y1 - y0) * t)
+                }
+            }
+            outX.add(classicKeys.centerX[k.last().toInt()])
+            outY.add(classicKeys.centerY[k.last().toInt()])
+            assertEquals(
+                word,
+                decoder.decode(outX.toFloatArray(), outY.toFloatArray(), outX.size, classicKeys).firstOrNull(),
+            )
+        }
+    }
 }
 
 /**

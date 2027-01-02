@@ -222,6 +222,70 @@
         </com.google.android.material.card.MaterialCardView>
         <TextView
             style="@style/SettingsSection"
+            android:text="@string/settings_appearance" />
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="20dp"
+            app:cardBackgroundColor="@color/status_bar_bg"
+            app:cardCornerRadius="12dp"
+            app:cardElevation="0dp"
+            app:strokeWidth="0dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="16dp"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="8dp">
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/pref_keyboard_layout"
+                        android:textColor="@color/on_surface"
+                        android:textSize="16sp" />
+                    <Spinner
+                        android:id="@+id/layout_picker"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp" />
+                </LinearLayout>
+                <View style="@style/SettingsDivider" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="16dp"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp">
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/pref_keyboard_theme"
+                        android:textColor="@color/on_surface"
+                        android:textSize="16sp" />
+                    <Spinner
+                        android:id="@+id/theme_picker"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp" />
+                    <TextView
+                        android:id="@+id/theme_dynamic_note"
+                        style="@style/SettingsNote"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/pref_dynamic_theme_unavailable"
+                        android:visibility="gone" />
+                </LinearLayout>
+
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+        <TextView
+            style="@style/SettingsSection"
             android:text="@string/settings_feedback" />
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"

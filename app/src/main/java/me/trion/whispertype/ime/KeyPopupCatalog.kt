@@ -43,6 +43,43 @@ object KeyPopupCatalog {
 
     private val space = listOf("😊", "😂", "👍", "❤️", "🔥", "🎉", "🙏")
 
+    private val digitHints = mapOf(
+        "q" to "1",
+        "w" to "2",
+        "e" to "3",
+        "r" to "4",
+        "t" to "5",
+        "y" to "6",
+        "u" to "7",
+        "i" to "8",
+        "o" to "9",
+        "p" to "0",
+    )
+
+    fun digitHintFor(letter: String): String? = digitHints[letter.lowercase()]
+
+    fun resolvePresetPopups(
+        label: String,
+        type: KeyType,
+        basePopups: List<String>,
+        uppercase: Boolean,
+        preset: KeyboardLayoutPreset,
+        emojiSearchActive: Boolean,
+    ): List<String> {
+        if (emojiSearchActive) return emptyList()
+        val resolvedBase = if (basePopups.isEmpty()) {
+            emptyList()
+        } else if (uppercase && type == KeyType.CHAR) {
+            popupsFor(label, uppercase = true)
+        } else {
+            basePopups
+        }
+        if (preset == KeyboardLayoutPreset.CLASSIC) return resolvedBase
+        val digit = if (type == KeyType.CHAR) digitHintFor(label) else null
+        if (digit == null) return resolvedBase
+        return listOf(digit) + resolvedBase.filter { it != digit }
+    }
+
     fun popupsFor(base: String): List<String> {
         if (base == " " || base.equals("space", ignoreCase = true)) return space
         val key = base.lowercase()

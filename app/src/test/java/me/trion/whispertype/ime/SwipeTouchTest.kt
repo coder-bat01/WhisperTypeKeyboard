@@ -30,14 +30,34 @@ class SwipeTouchTest {
     }
     private val w = keys.keyWidth
 
+    /** The app's STANDARD letter rows on a 360 dp wide phone at 3 px/dp: 50 dp keys, 8 dp gap, 0.5u row2 inset. */
+    private val standardKeys: SwipeDecoder.KeyGeometry = run {
+        val width = 1080f - 18f
+        val xs = FloatArray(26) { Float.NaN }
+        val ys = FloatArray(26) { Float.NaN }
+        fun row(letters: String, y: Float, before: Float, units: Float) = letters.forEachIndexed { i, c ->
+            xs[c - 'a'] = 9f + (before + i + 0.5f) * width / units
+            ys[c - 'a'] = y
+        }
+        row("qwertyuiop", 75f, 0f, 10f)
+        row("asdfghjkl", 249f, 0.5f, 10f)
+        row("zxcvbnm", 423f, 1.5f, 10f)
+        SwipeDecoder.KeyGeometry(xs, ys, width / 10f)
+    }
+
     private class Point(val x: Float, val y: Float)
 
-    private fun center(c: Char, dx: Float = 0f, dy: Float = 0f) =
-        Point(keys.centerX[c - 'a'] + dx * w, keys.centerY[c - 'a'] + dy * w)
+    private fun center(c: Char, dx: Float = 0f, dy: Float = 0f, geometry: SwipeDecoder.KeyGeometry = keys) =
+        Point(geometry.centerX[c - 'a'] + dx * geometry.keyWidth, geometry.centerY[c - 'a'] + dy * geometry.keyWidth)
 
     /** The finger moves along [path] in [millis], reported every 8 ms, then lifts. */
-    private fun touch(path: List<Point>, millis: Long, whileTyping: Boolean = false): SwipeTouch {
-        val touch = SwipeTouch(path[0].x, path[0].y, 1000L, whileTyping) { keys }
+    private fun touch(
+        path: List<Point>,
+        millis: Long,
+        whileTyping: Boolean = false,
+        geometry: SwipeDecoder.KeyGeometry = keys,
+    ): SwipeTouch {
+        val touch = SwipeTouch(path[0].x, path[0].y, 1000L, whileTyping) { geometry }
         val lengths = path.zipWithNext { a, b -> hypot(b.x - a.x, b.y - a.y) }
         val total = lengths.sum()
         for (t in (8..millis step 8) + millis) {
@@ -189,5 +209,57 @@ class SwipeTouchTest {
     fun `a tap that does not slide never looks at the keys`() {
         val touch = SwipeTouch(0f, 0f, 0L, whileTyping = false, slop = w / 2) { error("looked at the keys") }
         assertFalse(touch.add(w / 3, 0f, 200))
+    }
+
+    @Test
+    fun `standard geometry rejects sliding taps and recognizes common swipes`() {
+        val oSlide = listOf(
+            center('o', geometry = standardKeys),
+            center('o', 0.1f, 0.55f, geometry = standardKeys),
+        )
+        assertFalse(touch(oSlide, 60, geometry = standardKeys).isSwipe)
+
+        for (pair in listOf("ok", "as", "hj", "er")) {
+            val path = listOf(
+                center(pair[0], geometry = standardKeys),
+                center(pair[1], geometry = standardKeys),
+            )
+            assertFalse("$pair in 100 ms", touch(path, 100, geometry = standardKeys).isSwipe)
+            assertFalse("$pair in 250 ms", touch(path, 250, geometry = standardKeys).isSwipe)
+        }
+
+        for (word in listOf("to", "is", "in", "it", "the", "was", "you")) {
+            val path = SwipeDecoder.keysFor(word)!!.map { center('a' + it.toInt(), geometry = standardKeys) }
+            assertTrue(word, touch(path, 200, geometry = standardKeys).isSwipe)
+        }
+
+        val random = Random(5)
+        val words = File("src/main/assets/dictionary/en.txt").readLines().take(3000)
+            .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            .filter { (SwipeDecoder.keysFor(it)?.distinct()?.size ?: 0) >= 3 }
+        val missed = ArrayList<String>()
+        for (word in words) {
+            val raw = SwipeDecoder.keysFor(word)!!.map {
+                center(
+                    'a' + it.toInt(),
+                    (random.nextFloat() * 2 - 1) * 0.3f,
+                    (random.nextFloat() * 2 - 1) * 0.3f,
+                    geometry = standardKeys,
+                )
+            }
+            var path = raw
+            repeat(2) {
+                if (path.size < 3) return@repeat
+                val cut = path.zipWithNext { a, b ->
+                    listOf(
+                        Point(0.75f * a.x + 0.25f * b.x, 0.75f * a.y + 0.25f * b.y),
+                        Point(0.25f * a.x + 0.75f * b.x, 0.25f * a.y + 0.75f * b.y),
+                    )
+                }.flatten()
+                path = listOf(path.first()) + cut + path.last()
+            }
+            if (!touch(path, duration(path, random), geometry = standardKeys).isSwipe) missed.add(word)
+        }
+        assertTrue("standard missed ${missed.size} of ${words.size}: $missed", missed.size <= words.size / 100)
     }
 }

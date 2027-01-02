@@ -97,7 +97,26 @@
     <string name="pref_block_offensive">Block offensive words (unless you have typed them)</string>
     <string name="settings_back">Back</string>
     <string name="settings_typing">Typing</string>
-    <string name="settings_typing_summary">Capitals, punctuation, Enter key and vibration</string>
+    <string name="settings_typing_summary">Layout, theme, capitals, punctuation and vibration</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="pref_keyboard_layout">Keyboard layout</string>
+    <string-array name="keyboard_layout_options">
+        <item>Classic (default)</item>
+        <item>Standard (10-column)</item>
+    </string-array>
+    <string name="pref_keyboard_theme">Keyboard theme</string>
+    <string-array name="keyboard_theme_options">
+        <item>Dark (default)</item>
+        <item>Light</item>
+        <item>Follow system</item>
+        <item>Dynamic (Android 12+)</item>
+    </string-array>
+    <string name="pref_dynamic_theme_unavailable">Dynamic colors require Android 12 or newer. Using system light or dark theme instead.</string>
+    <string name="cd_clipboard">Clipboard</string>
+    <string name="cd_incognito">Incognito active</string>
+    <string name="cd_emoji">Emoji</string>
+    <string name="cd_settings">Settings</string>
+    <string name="cd_mic">Voice typing</string>
     <string name="settings_voice">Voice typing</string>
     <string name="settings_voice_summary">Speech model and dictation</string>
     <string name="settings_privacy">Privacy</string>

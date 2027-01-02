@@ -14,7 +14,7 @@ import android.graphics.drawable.Drawable
  */
 class SwipeTrail(color: Int, widthPx: Float) : Drawable() {
     private val path = Path()
-    private val baseAlpha = android.graphics.Color.alpha(color)
+    private var baseAlpha = android.graphics.Color.alpha(color)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color
         style = Paint.Style.STROKE
@@ -25,6 +25,15 @@ class SwipeTrail(color: Int, widthPx: Float) : Drawable() {
     private var fade: ValueAnimator? = null
     private var lastX = 0f
     private var lastY = 0f
+
+    fun setColor(color: Int) {
+        val fading = fade?.isRunning == true
+        val currentAlpha = paint.alpha
+        baseAlpha = android.graphics.Color.alpha(color)
+        paint.color = color
+        paint.alpha = if (fading) currentAlpha.coerceAtMost(baseAlpha) else baseAlpha
+        invalidateSelf()
+    }
 
     /** Starts a new trail at ([x], [y]), in the overlay host's coordinates. */
     fun start(x: Float, y: Float) {

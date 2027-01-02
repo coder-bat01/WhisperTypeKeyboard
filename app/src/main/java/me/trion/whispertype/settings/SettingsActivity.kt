@@ -1,7 +1,9 @@
 package me.trion.whispertype.settings
 
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -16,6 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.trion.whispertype.R
+import me.trion.whispertype.ime.KeyboardLayoutPreset
+import me.trion.whispertype.ime.KeyboardThemeMode
 import me.trion.whispertype.util.Prefs
 import me.trion.whispertype.voice.LocalAsrEngine
 import me.trion.whispertype.voice.ModelCatalog
@@ -213,6 +217,70 @@ class SettingsActivity : AppCompatActivity() {
         findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switch_enter_new_line).apply {
             isChecked = prefs.enterNewLine
             setOnCheckedChangeListener { _, checked -> prefs.enterNewLine = checked }
+        }
+        val layoutValues = listOf(
+            KeyboardLayoutPreset.CLASSIC,
+            KeyboardLayoutPreset.STANDARD,
+        )
+        findViewById<Spinner>(R.id.layout_picker).apply {
+            adapter = ArrayAdapter(
+                this@SettingsActivity,
+                android.R.layout.simple_spinner_item,
+                resources.getStringArray(R.array.keyboard_layout_options),
+            ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(layoutValues.indexOf(prefs.layoutPreset).coerceAtLeast(0), false)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val value = layoutValues.getOrNull(position) ?: return
+                    if (prefs.layoutPreset == value) return
+                    prefs.layoutPreset = value
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        val supportsDynamicTheme = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val themeValues = if (supportsDynamicTheme) {
+            listOf(
+                KeyboardThemeMode.DARK,
+                KeyboardThemeMode.LIGHT,
+                KeyboardThemeMode.SYSTEM,
+                KeyboardThemeMode.DYNAMIC,
+            )
+        } else {
+            listOf(
+                KeyboardThemeMode.DARK,
+                KeyboardThemeMode.LIGHT,
+                KeyboardThemeMode.SYSTEM,
+            )
+        }
+        val displayedTheme = if (!supportsDynamicTheme && prefs.themeMode == KeyboardThemeMode.DYNAMIC) {
+            KeyboardThemeMode.SYSTEM
+        } else {
+            prefs.themeMode
+        }
+        val initialThemeIndex = themeValues.indexOf(displayedTheme).coerceAtLeast(0)
+        var lastThemeIndex = initialThemeIndex
+        findViewById<TextView>(R.id.theme_dynamic_note).visibility =
+            if (supportsDynamicTheme) View.GONE else View.VISIBLE
+        findViewById<Spinner>(R.id.theme_picker).apply {
+            adapter = ArrayAdapter(
+                this@SettingsActivity,
+                android.R.layout.simple_spinner_item,
+                resources.getStringArray(R.array.keyboard_theme_options).take(themeValues.size),
+            ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(initialThemeIndex, false)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (position == lastThemeIndex) return
+                    val value = themeValues.getOrNull(position) ?: return
+                    lastThemeIndex = position
+                    if (prefs.themeMode == value) return
+                    prefs.themeMode = value
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
         }
 
 

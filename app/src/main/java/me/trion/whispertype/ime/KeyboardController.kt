@@ -2,15 +2,25 @@ package me.trion.whispertype.ime
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.TextUtils
+import android.util.StateSet
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.Button
@@ -20,7 +30,6 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +50,7 @@ import me.trion.whispertype.voice.VadAssets
 import me.trion.whispertype.voice.joinTranscriptSegments
 import java.io.File
 import java.util.Collections
+import kotlin.math.roundToInt
 
 class KeyboardController(
     private val context: Context,
@@ -127,13 +137,15 @@ class KeyboardController(
     /** Characters the last letter key press committed (the letter plus any automatic space). */
     private var lastCharCommitLength = 0
 
-    private val swipeTrail: SwipeTrail by lazy {
-        val c = ContextCompat.getColor(context, R.color.key_text)
-        SwipeTrail(
-            android.graphics.Color.argb(150, android.graphics.Color.red(c), android.graphics.Color.green(c), android.graphics.Color.blue(c)),
+    private var swipeTrailInstance: SwipeTrail? = null
+    private val swipeTrail: SwipeTrail
+        get() = swipeTrailInstance ?: SwipeTrail(
+            builtPalette.swipeTrail,
             6f * context.resources.displayMetrics.density,
-        ).also { root.overlay.add(it) }
-    }
+        ).also {
+            swipeTrailInstance = it
+            root.overlay.add(it)
+        }
 
     /** Suggestions refresh after the keystroke's own work, once per burst of keys. */
     private val suggestionsTask = Runnable { refreshSuggestionsNow() }
@@ -149,8 +161,12 @@ class KeyboardController(
     private val suggestionChips = ArrayList<TextView>(MAX_SUGGESTIONS)
     private val unigramStore = UnigramStore(File(context.filesDir, "unigrams.json"))
 
+    private val accessibilityManager =
+        context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    private val statusBar: View = root.findViewById(R.id.status_bar)
     private val statusText: TextView = root.findViewById(R.id.status_text)
-    private val settingsBtn: TextView = root.findViewById(R.id.btn_settings)
+    private val settingsBtn: ImageButton = root.findViewById(R.id.btn_settings)
+    private val micToolbarBtn: ImageButton = root.findViewById(R.id.btn_mic_toolbar)
     private val clipboardBtn: TextView = root.findViewById(R.id.btn_clipboard)
     private val emojiStripBtn: TextView = root.findViewById(R.id.btn_emoji_strip)
     private val incognitoGlyph: TextView = root.findViewById(R.id.incognito_glyph)
@@ -160,6 +176,8 @@ class KeyboardController(
     /** Password-manager chips are showing in place of word suggestions. */
     private var autofillShowing = false
     private val cursorBar: LinearLayout = root.findViewById(R.id.cursor_bar)
+    private val cursorBarButtons = ArrayList<TextView>(5)
+    private var cursorSelBtn: TextView? = null
     private val panelHost: FrameLayout = root.findViewById(R.id.panel_host)
     private val rows = listOf<LinearLayout>(
         root.findViewById(R.id.row0),
@@ -168,6 +186,23 @@ class KeyboardController(
         root.findViewById(R.id.row3),
         root.findViewById(R.id.row4)
     )
+
+    private var builtPreset: KeyboardLayoutPreset = prefs.layoutPreset
+    private var builtPalette: KeyboardPalette = KeyboardPaletteResolver.resolve(context, prefs.themeMode)
+    private var builtMetrics: KeyboardMetrics = currentMetrics(builtPreset)
+    private var dirtyAppearance = false
+    private var lastStatusWarning = false
+    private var lastRootWidth = 0
+    private var row2EdgeTarget: View? = null
+    private var edgeRoutedView: View? = null
+    private var shiftButtonState: ShiftState? = null
+    private val rootLayoutListener = View.OnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+        val newWidth = right - left
+        if (newWidth > 0 && newWidth != lastRootWidth) {
+            lastRootWidth = newWidth
+            applyRowHorizontalPadding(newWidth)
+        }
+    }
 
     private var mode = KeyboardLayout.Mode.LETTERS
     private var shiftState = ShiftState.OFF
@@ -227,13 +262,127 @@ class KeyboardController(
             mode = KeyboardLayout.Mode.EMOJI
             togglePanel(Panel.EMOJI)
         }
+        micToolbarBtn.setOnClickListener { onMicTapped() }
         recorder.onBytes = { bytes ->
             mainHandler.post { onRecordingBytes(bytes) }
         }
+        root.addOnLayoutChangeListener(rootLayoutListener)
+        installRow2EdgeRouting()
+        applyMetrics(builtMetrics)
         buildCursorBar()
         rebuildKeys()
+        applyTheme(builtPalette)
         refreshReadyStatus()
         refreshSuggestions()
+    }
+
+    private fun currentMetrics(preset: KeyboardLayoutPreset): KeyboardMetrics {
+        val config = context.resources.configuration
+        val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return KeyboardMetrics.effective(preset, isLandscape, config.screenHeightDp)
+    }
+
+    fun onAppearanceChanged() {
+        if (keyboardHidden) {
+            dirtyAppearance = true
+            return
+        }
+        val nextPreset = prefs.layoutPreset
+        val nextPalette = KeyboardPaletteResolver.resolve(context, prefs.themeMode)
+        val nextMetrics = currentMetrics(nextPreset)
+        val layoutChanged = nextPreset != builtPreset || nextMetrics != builtMetrics
+        val paletteChanged = nextPalette != builtPalette
+        if (!dirtyAppearance && !layoutChanged && !paletteChanged) return
+        dirtyAppearance = false
+        activePopup?.dismiss()
+        activePopup = null
+        row2EdgeTarget = null
+        edgeRoutedView = null
+        dropSwipe()
+        waitingSpace = null
+        settleSpace()
+        builtPreset = nextPreset
+        builtPalette = nextPalette
+        builtMetrics = nextMetrics
+        if (layoutChanged) applyMetrics(builtMetrics)
+        if (layoutChanged || paletteChanged) rebuildKeys()
+        applyTheme(builtPalette)
+    }
+
+    private fun applyMetrics(metrics: KeyboardMetrics) {
+        statusBar.layoutParams = statusBar.layoutParams.apply {
+            height = dp(metrics.toolbarHeightDp)
+        }
+        cursorBar.layoutParams = cursorBar.layoutParams.apply {
+            height = dp(metrics.toolbarHeightDp)
+        }
+        rows.forEachIndexed { index, row ->
+            val lp = row.layoutParams
+            lp.height = dp(metrics.rowHeightDp)
+            if (lp is LinearLayout.LayoutParams) {
+                lp.bottomMargin = if (index < rows.lastIndex) dp(metrics.rowGapDp) else 0
+            }
+            row.layoutParams = lp
+        }
+    }
+
+    private fun applyTheme(palette: KeyboardPalette) {
+        root.setBackgroundColor(palette.keyboardBg)
+        statusBar.setBackgroundColor(palette.statusBarBg)
+        statusText.setTextColor(if (lastStatusWarning) palette.statusWarn else palette.onKeySecondary)
+        incognitoGlyph.setTextColor(palette.onKeySecondary)
+        settingsBtn.setColorFilter(palette.onKeySecondary)
+        settingsBtn.background = borderlessRippleDrawable(palette.ripple)
+        clipboardBtn.setTextColor(palette.onKey)
+        clipboardBtn.background = borderlessRippleDrawable(palette.ripple)
+        emojiStripBtn.setTextColor(palette.onKey)
+        emojiStripBtn.background = borderlessRippleDrawable(palette.ripple)
+        swipeTrailInstance?.setColor(palette.swipeTrail)
+        applySuggestionChipsTheme(palette)
+        updateCursorBarTheme()
+        syncMicButtons()
+    }
+
+    private fun syncToolbarVisibility() {
+        val showStatus = statusText.visibility == View.VISIBLE
+        val emojiSearchActive = isEmojiSearchActive()
+        clipboardBtn.visibility = if (showStatus) View.GONE else View.VISIBLE
+        emojiStripBtn.visibility =
+            if (showStatus || mode == KeyboardLayout.Mode.EMOJI || panel == Panel.EMOJI) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
+        micToolbarBtn.visibility =
+            if (builtPreset == KeyboardLayoutPreset.STANDARD && !emojiSearchActive) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+    }
+
+    private fun syncMicButtons() {
+        val palette = builtPalette
+        val active = isListening
+        val density = context.resources.displayMetrics.density
+        micButton?.let { btn ->
+            btn.isSelected = active
+            if (btn is ImageButton && btn !== micToolbarBtn) {
+                btn.setColorFilter(if (active) palette.onMicActive else palette.onMic)
+            }
+        }
+        micToolbarBtn.isSelected = active
+        micToolbarBtn.setColorFilter(if (active) palette.onMicActive else palette.onKey)
+        micToolbarBtn.background = if (active) {
+            stateKeyDrawable(
+                normalColor = palette.micActiveBg,
+                pressedColor = palette.micActiveBg,
+                rippleColor = palette.ripple,
+                radiusPx = 18f * density,
+            )
+        } else {
+            borderlessRippleDrawable(palette.ripple)
+        }
     }
 
     fun onStartInput() {
@@ -247,6 +396,7 @@ class KeyboardController(
         if (isListening && isPasswordField()) {
             if (liveTextOwner != null) cancelCurrentRecording() else stopAndTranscribe()
         }
+        onAppearanceChanged()
         if (!isListening && !isTranscribing) {
             refreshReadyStatus()
         }
@@ -295,6 +445,10 @@ class KeyboardController(
     }
 
     fun destroy() {
+        root.removeOnLayoutChangeListener(rootLayoutListener)
+        rows[2].setOnTouchListener(null)
+        row2EdgeTarget = null
+        edgeRoutedView = null
         swipeWorker.shutdownNow()
         deleteJob?.let { mainHandler.removeCallbacks(it) }
         mainHandler.removeCallbacks(releaseIdleModel)
@@ -431,8 +585,16 @@ class KeyboardController(
     }
 
     private fun rebuildKeys() {
+        row2EdgeTarget = null
+        edgeRoutedView = null
+        micButton = null
+        shiftButtonState = null
         val emojiSearchActive = isEmojiSearchActive()
-        val layout = if (emojiSearchActive) KeyboardLayout.emojiSearch else KeyboardLayout.rowsFor(mode)
+        val layout = if (emojiSearchActive) {
+            KeyboardLayout.emojiSearchRows(builtPreset)
+        } else {
+            KeyboardLayout.rowsFor(mode, builtPreset)
+        }
         rows[0].visibility = View.GONE
         val hideTypingRows = panel != Panel.NONE && !emojiSearchActive
         for (i in 1..3) {
@@ -440,9 +602,9 @@ class KeyboardController(
         }
         rows[4].visibility = View.VISIBLE
         panelHost.visibility = if (panel != Panel.NONE) View.VISIBLE else View.GONE
-        setPanelHeight(if (emojiSearchActive) SEARCH_PANEL_HEIGHT_DP else BROWSE_PANEL_HEIGHT_DP)
-        emojiStripBtn.visibility =
-            if (mode == KeyboardLayout.Mode.EMOJI || panel == Panel.EMOJI) View.GONE else View.VISIBLE
+        setPanelHeight(
+            if (emojiSearchActive) builtMetrics.searchPanelHeightDp else builtMetrics.browsePanelHeightDp
+        )
 
         val mapped: List<List<KeyDef>> = listOf(emptyList<KeyDef>()) + layout
         // Ask the app for the text once, not once per key: each ask is a
@@ -451,8 +613,13 @@ class KeyboardController(
         rows.forEachIndexed { index, row ->
             row.removeAllViews()
             val keys = mapped.getOrNull(index) ?: return@forEachIndexed
-            keys.forEach { key -> row.addView(createKeyView(key, uppercase)) }
+            keys.forEach { key -> row.addView(createKeyView(key, uppercase, index)) }
         }
+        val rowWidth = root.width.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+        lastRootWidth = root.width
+        applyRowHorizontalPadding(rowWidth)
+        syncToolbarVisibility()
+        syncMicButtons()
         when (panel) {
             Panel.EMOJI -> showEmojiPanel()
             Panel.CLIPBOARD -> showClipboardPanel()
@@ -460,8 +627,92 @@ class KeyboardController(
         }
     }
 
+    private fun applyRowHorizontalPadding(rowWidth: Int) {
+        val basePad = dp(3)
+        val usable = (rowWidth - basePad * 2).coerceAtLeast(0)
+        val emojiSearchActive = isEmojiSearchActive()
+        val insetRow2 = builtMetrics.row2SideInsetFraction > 0f &&
+            rows[2].childCount == 9 &&
+            (emojiSearchActive || mode == KeyboardLayout.Mode.LETTERS || mode == KeyboardLayout.Mode.SYMBOLS)
+        val sideInset = if (insetRow2) (usable * builtMetrics.row2SideInsetFraction).roundToInt() else 0
+        val leftInsetRow3 = if (emojiSearchActive && builtMetrics.emojiSearchLeftInsetFraction > 0f) {
+            (usable * builtMetrics.emojiSearchLeftInsetFraction).roundToInt()
+        } else {
+            0
+        }
+        rows.forEachIndexed { index, row ->
+            when (index) {
+                2 -> row.setPadding(basePad + sideInset, 0, basePad + sideInset, 0)
+                3 -> row.setPadding(basePad + leftInsetRow3, 0, basePad, 0)
+                else -> row.setPadding(basePad, 0, basePad, 0)
+            }
+        }
+    }
+
+    private fun canEdgeRouteRow2(row: LinearLayout): Boolean {
+        if (builtPreset != KeyboardLayoutPreset.STANDARD) return false
+        if (accessibilityManager?.isTouchExplorationEnabled == true) return false
+        if (panel != Panel.NONE && !isEmojiSearchActive()) return false
+        if (row.childCount != 9) return false
+        for (i in 0 until row.childCount) {
+            val key = row.getChildAt(i).tag as? KeyDef ?: return false
+            if (key.type != KeyType.CHAR) return false
+        }
+        return true
+    }
+
+    private fun installRow2EdgeRouting() {
+        rows[2].setOnTouchListener { v, event ->
+            val row = v as LinearLayout
+            val action = event.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) {
+                row2EdgeTarget = null
+                edgeRoutedView = null
+                if (!canEdgeRouteRow2(row)) return@setOnTouchListener false
+                val first = row.getChildAt(0)
+                val last = row.getChildAt(row.childCount - 1)
+                val maxMargin = (24f * context.resources.displayMetrics.density).roundToInt()
+                val leftBand = minOf(first.left.coerceAtLeast(0), maxMargin)
+                val rightBand = minOf((row.width - last.right).coerceAtLeast(0), maxMargin)
+                row2EdgeTarget = when {
+                    leftBand > 0 && event.x >= first.left - leftBand && event.x < first.left -> first
+                    rightBand > 0 && event.x >= last.right && event.x < last.right + rightBand -> last
+                    else -> null
+                }
+                edgeRoutedView = row2EdgeTarget
+            }
+            val target = row2EdgeTarget ?: return@setOnTouchListener false
+            if (!target.isAttachedToWindow) {
+                row2EdgeTarget = null
+                edgeRoutedView = null
+                return@setOnTouchListener false
+            }
+            val forwarded = MotionEvent.obtain(event)
+            try {
+                forwarded.offsetLocation(
+                    (row.scrollX - target.left).toFloat(),
+                    (row.scrollY - target.top).toFloat(),
+                )
+                target.dispatchTouchEvent(forwarded)
+            } finally {
+                forwarded.recycle()
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    row2EdgeTarget = null
+                    if (edgeRoutedView === target) edgeRoutedView = null
+                }
+            }
+            true
+        }
+    }
+
     private fun isEmojiSearchActive(): Boolean {
         return panel == Panel.EMOJI && emojiPanelMode == EmojiPanelMode.SEARCH
+    }
+
+    private fun shiftIconRes(): Int = when (shiftState) {
+        ShiftState.OFF -> R.drawable.ic_shift_off
+        ShiftState.ONCE -> R.drawable.ic_shift_once
+        ShiftState.LOCKED -> R.drawable.ic_shift_locked
     }
 
     private fun refreshKeyLabels() {
@@ -477,16 +728,21 @@ class KeyboardController(
                         if (child.text.toString() != label) child.text = label
                     }
                     is ImageButton -> if (key.type == KeyType.SHIFT) {
-                        val alpha = if (shiftState == ShiftState.OFF) 0.7f else 1f
-                        if (child.alpha != alpha) child.alpha = alpha
+                        if (shiftButtonState != shiftState) {
+                            shiftButtonState = shiftState
+                            child.setImageResource(shiftIconRes())
+                        }
+                        if (child.alpha != 1f) child.alpha = 1f
+                        child.setColorFilter(builtPalette.onSpecial)
                     }
                 }
             }
         }
     }
 
-    private fun createKeyView(key: KeyDef, uppercase: Boolean): View {
+    private fun createKeyView(key: KeyDef, uppercase: Boolean, rowIndex: Int): View {
         val density = context.resources.displayMetrics.density
+        val palette = builtPalette
         val emojiSearchActive = isEmojiSearchActive()
         val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, key.weight)
 
@@ -494,7 +750,6 @@ class KeyboardController(
             ImageButton(context).apply {
                 scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
                 setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
-                setColorFilter(ContextCompat.getColor(context, R.color.key_text))
                 minimumWidth = 0
                 minimumHeight = 0
                 when (key.type) {
@@ -502,26 +757,62 @@ class KeyboardController(
                         setImageResource(R.drawable.ic_mic)
                         micButton = this
                         isSelected = isListening
+                        setColorFilter(if (isListening) palette.onMicActive else palette.onMic)
                     }
-                    KeyType.BACKSPACE -> setImageResource(R.drawable.ic_backspace)
+                    KeyType.BACKSPACE -> {
+                        setImageResource(R.drawable.ic_backspace)
+                        setColorFilter(palette.onSpecial)
+                    }
                     KeyType.SHIFT -> {
-                        setImageResource(R.drawable.ic_shift)
-                        alpha = if (shiftState == ShiftState.OFF) 0.7f else 1f
+                        shiftButtonState = shiftState
+                        setImageResource(shiftIconRes())
+                        alpha = 1f
+                        setColorFilter(palette.onSpecial)
                     }
                     else -> Unit
                 }
             }
         } else {
-            Button(context).apply {
+            val showHint = builtPreset == KeyboardLayoutPreset.STANDARD &&
+                !emojiSearchActive &&
+                key.hint.isNotEmpty()
+            val button: Button = if (showHint) {
+                HintKeyButton(context).apply {
+                    hintText = key.hint
+                    hintColor = palette.hintText
+                    hintSizePx = 9f * density
+                    hintInsetEndPx = (4f * density).roundToInt()
+                    minHeightForHintPx = (40f * density).roundToInt()
+                }
+            } else {
+                Button(context)
+            }
+            val isSymbolsRow3Char = builtPreset == KeyboardLayoutPreset.STANDARD &&
+                mode == KeyboardLayout.Mode.SYMBOLS &&
+                key.type == KeyType.CHAR &&
+                rowIndex == 3
+            val isSymbolsMode123 = builtPreset == KeyboardLayoutPreset.STANDARD &&
+                mode == KeyboardLayout.Mode.SYMBOLS &&
+                key.type == KeyType.MODE_123
+            button.apply {
                 text = displayLabel(key, uppercase)
                 isAllCaps = false
+                maxLines = 1
                 textSize = when (key.type) {
                     KeyType.SPACE -> 14f
-                    KeyType.MODE_123, KeyType.MODE_ABC, KeyType.MODE_SYMBOLS -> 13f
+                    KeyType.MODE_123 -> if (isSymbolsMode123) 12f else 13f
+                    KeyType.MODE_ABC, KeyType.MODE_SYMBOLS -> 13f
                     KeyType.MODE_EMOJI -> 16f
-                    else -> 18f
+                    else -> if (isSymbolsRow3Char) 16f else 18f
                 }
-                setTextColor(ContextCompat.getColor(context, R.color.key_text))
+                setTextColor(
+                    when (key.type) {
+                        KeyType.ENTER -> palette.onAction
+                        KeyType.MODE_123, KeyType.MODE_ABC,
+                        KeyType.MODE_SYMBOLS, KeyType.MODE_EMOJI -> palette.onSpecial
+                        else -> palette.onKey
+                    }
+                )
                 setPadding(0, 0, 0, 0)
                 stateListAnimator = null
                 elevation = 0f
@@ -532,25 +823,16 @@ class KeyboardController(
 
         view.tag = key
         view.layoutParams = params
-        val gap = (1.5f * density).toInt().coerceAtLeast(1)
-        val chrome = ContextCompat.getDrawable(
-            context,
-            when (key.type) {
-                KeyType.MIC -> R.drawable.key_background_mic
-                KeyType.ENTER -> R.drawable.key_background_action
-                KeyType.SHIFT, KeyType.BACKSPACE, KeyType.MODE_123, KeyType.MODE_ABC,
-                KeyType.MODE_SYMBOLS, KeyType.MODE_EMOJI ->
-                    R.drawable.key_background_special
-                else -> R.drawable.key_background
-            }
-        )
-        view.background = InsetDrawable(chrome, gap, 0, gap, 0)
+        view.background = keyBackgroundDrawable(key, palette, density)
         view.contentDescription = when {
             emojiSearchActive && key.type == KeyType.CHAR -> "emoji-search-key-${key.label}"
             emojiSearchActive && key.type == KeyType.SPACE -> "emoji-search-space"
             emojiSearchActive && key.type == KeyType.BACKSPACE -> "emoji-search-backspace"
             key.type == KeyType.CHAR -> "key-${key.label}"
             key.type == KeyType.SPACE -> "key-space"
+            key.type == KeyType.BACKSPACE -> "key-backspace"
+            key.type == KeyType.SHIFT -> "key-shift"
+            key.type == KeyType.MIC -> "key-mic"
             else -> view.contentDescription
         }
 
@@ -559,7 +841,7 @@ class KeyboardController(
             KeyType.MIC -> view.setOnClickListener { onMicTapped() }
             KeyType.SPACE -> if (emojiSearchActive) bindPressKey(view, key) else bindSpace(view, key)
             else -> {
-                val popups = resolvedPopups(key, uppercase)
+                val popups = resolvedPopups(key, uppercase = false)
                 if (popups.isNotEmpty()) {
                     bindKeyWithPopup(view, key)
                 } else {
@@ -570,17 +852,111 @@ class KeyboardController(
         return view
     }
 
-    private fun resolvedPopups(key: KeyDef, uppercase: Boolean = shouldUppercase()): List<String> {
-        if (isEmojiSearchActive()) return emptyList()
-        if (key.popupLabels.isNotEmpty()) {
-            return if (uppercase && key.type == KeyType.CHAR) {
-                KeyPopupCatalog.popupsFor(key.label, uppercase = true)
-            } else {
-                key.popupLabels
-            }
+    private fun keyBackgroundDrawable(
+        key: KeyDef,
+        palette: KeyboardPalette,
+        density: Float,
+    ): InsetDrawable {
+        val gap = (builtMetrics.keyGapDp * density).roundToInt().coerceAtLeast(1)
+        val isModKey = when (key.type) {
+            KeyType.SHIFT, KeyType.BACKSPACE, KeyType.MODE_123, KeyType.MODE_ABC,
+            KeyType.MODE_SYMBOLS, KeyType.MODE_EMOJI, KeyType.ENTER, KeyType.MIC -> true
+            else -> false
         }
-        return emptyList()
+        val radiusPx = if (builtMetrics.pillModKeys && isModKey) {
+            (builtMetrics.rowHeightDp / 2f) * density
+        } else {
+            builtMetrics.letterRadiusDp * density
+        }
+        val chrome: Drawable = when (key.type) {
+            KeyType.MIC -> micKeyDrawable(palette, radiusPx)
+            KeyType.ENTER -> stateKeyDrawable(
+                palette.actionBg,
+                palette.actionBgPressed,
+                palette.ripple,
+                radiusPx,
+            )
+            KeyType.SHIFT, KeyType.BACKSPACE, KeyType.MODE_123, KeyType.MODE_ABC,
+            KeyType.MODE_SYMBOLS, KeyType.MODE_EMOJI -> stateKeyDrawable(
+                palette.keySpecialBg,
+                palette.keySpecialBgPressed,
+                palette.ripple,
+                radiusPx,
+            )
+            else -> stateKeyDrawable(
+                palette.keyBg,
+                palette.keyBgPressed,
+                palette.ripple,
+                radiusPx,
+            )
+        }
+        return InsetDrawable(chrome, gap, 0, gap, 0)
     }
+
+    private fun stateKeyDrawable(
+        normalColor: Int,
+        pressedColor: Int,
+        rippleColor: Int,
+        radiusPx: Float,
+    ): Drawable {
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedShape(pressedColor, radiusPx))
+            addState(StateSet.WILD_CARD, roundedShape(normalColor, radiusPx))
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(rippleColor),
+            states,
+            roundedShape(Color.WHITE, radiusPx),
+        )
+    }
+
+    private fun micKeyDrawable(palette: KeyboardPalette, radiusPx: Float): Drawable {
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_selected), roundedShape(palette.micActiveBg, radiusPx))
+            addState(intArrayOf(android.R.attr.state_pressed), roundedShape(palette.micBgPressed, radiusPx))
+            addState(StateSet.WILD_CARD, roundedShape(palette.micBg, radiusPx))
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(palette.ripple),
+            states,
+            roundedShape(Color.WHITE, radiusPx),
+        )
+    }
+
+    private fun popupCellDrawable(palette: KeyboardPalette, radiusPx: Float): Drawable {
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_selected), roundedShape(palette.popupSelectedBg, radiusPx))
+            addState(intArrayOf(android.R.attr.state_pressed), roundedShape(palette.keyBgPressed, radiusPx))
+            addState(StateSet.WILD_CARD, roundedShape(palette.keyBg, radiusPx))
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(palette.ripple),
+            states,
+            roundedShape(Color.WHITE, radiusPx),
+        )
+    }
+
+    private fun borderlessRippleDrawable(rippleColor: Int): RippleDrawable =
+        RippleDrawable(ColorStateList.valueOf(rippleColor), null, null)
+
+    private fun roundedShape(color: Int, radiusPx: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(color)
+            cornerRadius = radiusPx
+        }
+
+    private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).roundToInt()
+
+    private fun resolvedPopups(key: KeyDef, uppercase: Boolean = shouldUppercase()): List<String> =
+        KeyPopupCatalog.resolvePresetPopups(
+            label = key.label,
+            type = key.type,
+            basePopups = key.popupLabels,
+            uppercase = uppercase,
+            preset = builtPreset,
+            emojiSearchActive = isEmojiSearchActive(),
+        )
 
     private fun displayLabel(key: KeyDef, uppercase: Boolean): String {
         return when (key.type) {
@@ -629,7 +1005,10 @@ class KeyboardController(
                     deleteJob?.let { mainHandler.removeCallbacks(it) }
                     deleteJob = null
                     val searchBackspace = isEmojiSearchActive()
-                    if (event.action == MotionEvent.ACTION_UP && !searchBackspace && downX - event.x > 48f) {
+                    if (event.action == MotionEvent.ACTION_UP &&
+                        !searchBackspace &&
+                        downX - event.x > 32f * context.resources.displayMetrics.density
+                    ) {
                         deleteWord()
                     }
                     if (!searchBackspace) refreshSuggestions()
@@ -654,7 +1033,10 @@ class KeyboardController(
             performHaptic()
             cursorVisible = !cursorVisible
             cursorBar.visibility = if (cursorVisible) View.VISIBLE else View.GONE
-            if (!cursorVisible) selecting = false
+            if (!cursorVisible) {
+                selecting = false
+                updateCursorBarTheme()
+            }
         }
         view.setOnTouchListener { v, event ->
             when (event.action) {
@@ -1184,8 +1566,15 @@ class KeyboardController(
                         highlighted = highlightPopup(event.rawX)
                     } else if (swipeMove(v, event)) {
                         v.removeCallbacks(longPressRunnable)
-                    } else if (hasSlid(v) || !KeyTouch.insideView(event.x, event.y, v.width, v.height)) {
-                        v.removeCallbacks(longPressRunnable)
+                    } else {
+                        val outside = if (edgeRoutedView === v) {
+                            event.y < 0f || event.y >= v.height
+                        } else {
+                            !KeyTouch.insideView(event.x, event.y, v.width, v.height)
+                        }
+                        if (hasSlid(v) || outside) {
+                            v.removeCallbacks(longPressRunnable)
+                        }
                     }
                     true
                 }
@@ -1197,9 +1586,9 @@ class KeyboardController(
                     if (longPressed) {
                         val current = resolvedPopups(key, uppercaseAtPress)
                         val label = if (highlighted in current.indices) current[highlighted] else null
-                        if (label != null) {
+                        if (label != null && !isEmojiSearchActive()) {
                             inputConnectionProvider()?.deleteSurroundingText(1, 0)
-                            commitPopupText(label)
+                            commitPopupText(label, fromKeyPopup = true)
                         }
                         activePopup?.dismiss()
                     }
@@ -1228,6 +1617,7 @@ class KeyboardController(
             child.getLocationOnScreen(loc)
             val hit = rawX >= loc[0] && rawX <= loc[0] + child.width
             child.isSelected = hit
+            (child as? TextView)?.setTextColor(if (hit) builtPalette.onAction else builtPalette.onKey)
             child.alpha = if (hit) 1f else 0.55f
             if (hit) found = i
         }
@@ -1239,23 +1629,26 @@ class KeyboardController(
         activePopup = null
 
         val density = context.resources.displayMetrics.density
+        val palette = builtPalette
         val gap = (8 * density).toInt()
+        val cellRadiusPx = builtMetrics.letterRadiusDp * density
+        val cellTextSize = if (labels.size >= 8) 15f else 18f
 
         val popupContent = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
-            setBackgroundColor(ContextCompat.getColor(context, R.color.keyboard_bg))
+            background = roundedShape(palette.popupBg, 8f * density)
             elevation = 6f * density
         }
 
         labels.forEach { label ->
             val btn = TextView(context).apply {
                 text = label
-                textSize = 18f
+                textSize = cellTextSize
                 gravity = Gravity.CENTER
-                setTextColor(ContextCompat.getColor(context, R.color.key_text))
+                setTextColor(palette.onKey)
                 setPadding((14 * density).toInt(), (10 * density).toInt(), (14 * density).toInt(), (10 * density).toInt())
-                background = ContextCompat.getDrawable(context, R.drawable.key_background)
+                background = popupCellDrawable(palette, cellRadiusPx)
                 isClickable = true
                 isFocusable = false
             }
@@ -1306,10 +1699,15 @@ class KeyboardController(
             val label = labels[i]
             child.setOnClickListener {
                 performHaptic()
+                if (replaceLastChar && isEmojiSearchActive()) {
+                    anchor.isPressed = false
+                    popup.dismiss()
+                    return@setOnClickListener
+                }
                 // A key popup already committed its base letter on ACTION_DOWN, so
                 // replace it; emoji skin-tone popups have nothing to replace.
                 if (replaceLastChar) inputConnectionProvider()?.deleteSurroundingText(1, 0)
-                commitPopupText(label)
+                commitPopupText(label, fromKeyPopup = replaceLastChar)
                 anchor.isPressed = false
                 popup.dismiss()
             }
@@ -1325,7 +1723,8 @@ class KeyboardController(
         return popup
     }
 
-    private fun commitPopupText(text: String) {
+    private fun commitPopupText(text: String, fromKeyPopup: Boolean = false) {
+        if (fromKeyPopup && isEmojiSearchActive()) return
         inputConnectionProvider()?.commitText(text, 1)
         if (!isPrivate() && text.any { Character.getType(it) == Character.OTHER_SYMBOL.toInt() }) {
             rememberEmoji(text)
@@ -1417,7 +1816,7 @@ class KeyboardController(
         isListening = true
         dictationTarget.start(currentFieldKey())
         dictationPrivate = isPrivate()
-        micButton?.isSelected = true
+        syncMicButtons()
         setStatus(context.getString(R.string.status_listening), warning = false, showStatus = true)
         performHaptic()
     }
@@ -1487,7 +1886,7 @@ class KeyboardController(
             return
         }
         isListening = true
-        micButton?.isSelected = true
+        syncMicButtons()
         setStatus(
             context.getString(if (loading) R.string.status_loading_voice_model else R.string.status_listening),
             warning = false,
@@ -1546,8 +1945,8 @@ class KeyboardController(
     private fun stopAndTranscribe() {
         if (!isListening) return
         isListening = false
-        micButton?.isSelected = false
         isTranscribing = true
+        syncMicButtons()
         setStatus(context.getString(R.string.status_transcribing), warning = false, showStatus = true)
 
         liveSession?.let { live ->
@@ -1600,7 +1999,7 @@ class KeyboardController(
     private fun cancelCurrentRecording() {
         isListening = false
         isTranscribing = false
-        micButton?.isSelected = false
+        syncMicButtons()
         recorder.cancel()
         recorder.onSegmentFile = null
         recorder.onPcm = null
@@ -1657,17 +2056,21 @@ class KeyboardController(
     }
 
     private fun setStatus(text: String, warning: Boolean, showStatus: Boolean) {
+        lastStatusWarning = warning
         statusText.text = text
         statusText.setTextColor(
-            ContextCompat.getColor(context, if (warning) R.color.status_warn else R.color.key_text_secondary)
+            if (warning) builtPalette.statusWarn else builtPalette.onKeySecondary
         )
         if (showStatus) {
             statusText.visibility = View.VISIBLE
             suggestionRow.visibility = View.GONE
+            autofillScroll.visibility = View.GONE
         } else if (!isListening && !isTranscribing) {
             statusText.visibility = View.GONE
             suggestionRow.visibility = if (autofillShowing) View.GONE else View.VISIBLE
+            autofillScroll.visibility = if (autofillShowing) View.VISIBLE else View.GONE
         }
+        syncToolbarVisibility()
     }
 
     /**
@@ -1695,7 +2098,8 @@ class KeyboardController(
             )
         }
         autofillShowing = chips.isNotEmpty()
-        autofillScroll.visibility = if (autofillShowing) View.VISIBLE else View.GONE
+        autofillScroll.visibility =
+            if (autofillShowing && statusText.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         if (statusText.visibility != View.VISIBLE) {
             suggestionRow.visibility = if (autofillShowing) View.GONE else View.VISIBLE
         }
@@ -1802,18 +2206,36 @@ class KeyboardController(
     private fun ensureSuggestionChips() {
         if (suggestionChips.isNotEmpty()) return
         val density = context.resources.displayMetrics.density
+        val padPx = suggestionChipHorizontalPaddingPx(density)
         suggestionRow.removeAllViews()
         repeat(MAX_SUGGESTIONS) {
             val chip = TextView(context).apply {
                 gravity = Gravity.CENTER
-                setTextColor(ContextCompat.getColor(context, R.color.key_text))
+                setTextColor(builtPalette.onKey)
                 textSize = 14f
-                setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(padPx, 0, padPx, 0)
+                background = borderlessRippleDrawable(builtPalette.ripple)
                 visibility = View.GONE
                 setOnClickListener { v -> (v.tag as? SuggestionItem)?.let(::applySuggestion) }
             }
             suggestionChips += chip
             suggestionRow.addView(chip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+    }
+
+    private fun suggestionChipHorizontalPaddingPx(density: Float): Int =
+        ((if (context.resources.configuration.screenWidthDp < 360) 4 else 10) * density).roundToInt()
+
+    private fun applySuggestionChipsTheme(palette: KeyboardPalette) {
+        val padPx = suggestionChipHorizontalPaddingPx(context.resources.displayMetrics.density)
+        suggestionChips.forEach { chip ->
+            chip.setTextColor(palette.onKey)
+            chip.maxLines = 1
+            chip.ellipsize = TextUtils.TruncateAt.END
+            chip.setPadding(padPx, 0, padPx, 0)
+            chip.background = borderlessRippleDrawable(palette.ripple)
         }
     }
 
@@ -1872,7 +2294,8 @@ class KeyboardController(
         cursorVisible = false
         cursorBar.visibility = View.GONE
         selecting = false
-        setPanelHeight(BROWSE_PANEL_HEIGHT_DP)
+        updateCursorBarTheme()
+        setPanelHeight(builtMetrics.browsePanelHeightDp)
     }
 
     private fun resetEmojiPanel() {
@@ -1929,6 +2352,7 @@ class KeyboardController(
                 },
                 onEmoji = ::commitEmoji,
                 onTones = tones,
+                palette = builtPalette,
             )
             EmojiPanelMode.SEARCH -> emojiPanelView.renderSearch(
                 query = emojiSearchSession.query,
@@ -1948,6 +2372,7 @@ class KeyboardController(
                     rebuildKeys()
                 },
                 onTones = tones,
+                palette = builtPalette,
             )
         }
     }
@@ -1955,20 +2380,31 @@ class KeyboardController(
     private fun showClipboardPanel() {
         panelHost.removeAllViews()
         val density = context.resources.displayMetrics.density
-        val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val palette = builtPalette
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.keyboardBg)
+        }
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(context).apply {
             text = context.getString(R.string.clipboard_title)
-            setTextColor(ContextCompat.getColor(context, R.color.key_text))
+            setTextColor(palette.onKey)
             textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val clear = TextView(context).apply {
-            text = context.getString(R.string.clipboard_clear)
-            setTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
+            text = context.getString(
+                if (System.currentTimeMillis() < clearArmedUntil) {
+                    R.string.clipboard_clear_confirm
+                } else {
+                    R.string.clipboard_clear
+                }
+            )
+            setTextColor(palette.onKeySecondary)
+            background = borderlessRippleDrawable(palette.ripple)
             textSize = 13f
             setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
             setOnClickListener {
@@ -1991,7 +2427,7 @@ class KeyboardController(
         if (items.isEmpty()) {
             val empty = TextView(context).apply {
                 text = context.getString(R.string.clipboard_empty)
-                setTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
+                setTextColor(palette.onKeySecondary)
                 gravity = Gravity.CENTER
                 setPadding(0, (24 * density).toInt(), 0, 0)
             }
@@ -2006,9 +2442,10 @@ class KeyboardController(
                 }
                 val preview = TextView(context).apply {
                     text = item.text.replace('\n', ' ')
-                    setTextColor(ContextCompat.getColor(context, R.color.key_text))
+                    setTextColor(palette.onKey)
+                    background = borderlessRippleDrawable(palette.ripple)
                     maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     setOnClickListener {
                         inputConnectionProvider()?.commitText(item.text, 1)
@@ -2016,7 +2453,8 @@ class KeyboardController(
                 }
                 val del = TextView(context).apply {
                     text = "×"
-                    setTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
+                    setTextColor(palette.onKeySecondary)
+                    background = borderlessRippleDrawable(palette.ripple)
                     textSize = 18f
                     setPadding((10 * density).toInt(), 0, (4 * density).toInt(), 0)
                     setOnClickListener {
@@ -2032,7 +2470,7 @@ class KeyboardController(
                             false
                         }
                         MotionEvent.ACTION_UP -> {
-                            if (startX - ev.x > 80f) {
+                            if (startX - ev.x > 56f * density) {
                                 clipboardStore.delete(item.id)
                                 showClipboardPanel()
                                 true
@@ -2057,11 +2495,14 @@ class KeyboardController(
 
     private fun buildCursorBar() {
         cursorBar.removeAllViews()
+        cursorBarButtons.clear()
+        cursorSelBtn = null
         val actions = listOf(
             R.string.cursor_word_left to { moveByWord(-1) },
             R.string.cursor_left to { moveBy(KeyEvent.KEYCODE_DPAD_LEFT) },
             R.string.cursor_sel to {
                 selecting = !selecting
+                updateCursorBarTheme()
             },
             R.string.cursor_right to { moveBy(KeyEvent.KEYCODE_DPAD_RIGHT) },
             R.string.cursor_word_right to { moveByWord(1) },
@@ -2070,14 +2511,36 @@ class KeyboardController(
             val btn = TextView(context).apply {
                 text = context.getString(res)
                 gravity = Gravity.CENTER
-                setTextColor(ContextCompat.getColor(context, R.color.key_text))
                 textSize = 13f
                 setOnClickListener {
                     performHaptic()
                     action()
                 }
             }
+            if (res == R.string.cursor_sel) cursorSelBtn = btn
+            cursorBarButtons += btn
             cursorBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        }
+        updateCursorBarTheme()
+    }
+
+    private fun updateCursorBarTheme() {
+        val palette = builtPalette
+        val density = context.resources.displayMetrics.density
+        cursorBar.setBackgroundColor(palette.statusBarBg)
+        cursorBarButtons.forEach { btn ->
+            if (btn === cursorSelBtn && selecting) {
+                btn.setTextColor(palette.onAction)
+                btn.background = stateKeyDrawable(
+                    normalColor = palette.selectionHighlight,
+                    pressedColor = palette.selectionHighlight,
+                    rippleColor = palette.ripple,
+                    radiusPx = 6f * density,
+                )
+            } else {
+                btn.setTextColor(palette.onKey)
+                btn.background = borderlessRippleDrawable(palette.ripple)
+            }
         }
     }
 
@@ -2116,8 +2579,6 @@ class KeyboardController(
         /** A touch that slid this many key widths is no longer a long press (and may be a swipe). */
         const val SLIDE_KEYS = 0.5f
         const val MAX_SUGGESTIONS = 3
-        const val SEARCH_PANEL_HEIGHT_DP = 112
-        const val BROWSE_PANEL_HEIGHT_DP = 162
     }
 
 }

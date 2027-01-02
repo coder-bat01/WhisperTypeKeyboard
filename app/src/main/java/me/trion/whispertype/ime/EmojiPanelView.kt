@@ -1,6 +1,10 @@
 package me.trion.whispertype.ime
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -8,7 +12,6 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import me.trion.whispertype.R
 
 internal class EmojiPanelView(
@@ -25,6 +28,7 @@ internal class EmojiPanelView(
         onGroup: (String) -> Unit,
         onEmoji: (EmojiItem) -> Unit,
         onTones: (View, List<String>) -> Unit,
+        palette: KeyboardPalette,
     ) {
         host.removeAllViews()
         val column = LinearLayout(context).apply {
@@ -34,8 +38,9 @@ internal class EmojiPanelView(
             id = R.id.emoji_search_entry
             hint = context.getString(R.string.emoji_search_hint)
             contentDescription = context.getString(R.string.emoji_search_hint)
-            setHintTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
-            setTextColor(ContextCompat.getColor(context, R.color.key_text))
+            setHintTextColor(palette.onKeySecondary)
+            setTextColor(palette.onKey)
+            background = pressRipple(palette.ripple)
             textSize = 14f
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -52,7 +57,8 @@ internal class EmojiPanelView(
             val tab = TextView(context).apply {
                 text = if (group == RECENTS_GROUP) "🕒" else group.substringBefore(' ')
                 contentDescription = group
-                setTextColor(ContextCompat.getColor(context, R.color.key_text))
+                setTextColor(palette.onKey)
+                background = pressRipple(palette.ripple)
                 textSize = 12f
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 setOnClickListener { onGroup(group) }
@@ -70,7 +76,7 @@ internal class EmojiPanelView(
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)),
         )
         column.addView(
-            emojiGrid(items, showNoResults = false, onEmoji, onTones),
+            emojiGrid(items, showNoResults = false, onEmoji, onTones, palette),
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
         )
         attach(column)
@@ -83,6 +89,7 @@ internal class EmojiPanelView(
         onClear: () -> Unit,
         onEmoji: (EmojiItem) -> Unit,
         onTones: (View, List<String>) -> Unit,
+        palette: KeyboardPalette,
     ) {
         host.removeAllViews()
         val column = LinearLayout(context).apply {
@@ -97,7 +104,8 @@ internal class EmojiPanelView(
             text = "‹"
             textSize = 24f
             gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(context, R.color.key_text))
+            setTextColor(palette.onKey)
+            background = pressRipple(palette.ripple)
             contentDescription = context.getString(R.string.emoji_search_back)
             setOnClickListener { onBack() }
         }
@@ -107,8 +115,8 @@ internal class EmojiPanelView(
             hint = context.getString(R.string.emoji_search_hint)
             textSize = 14f
             gravity = Gravity.CENTER_VERTICAL
-            setTextColor(ContextCompat.getColor(context, R.color.key_text))
-            setHintTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
+            setTextColor(palette.onKey)
+            setHintTextColor(palette.onKeySecondary)
             setPadding(dp(4), 0, dp(4), 0)
         }
         val clearView = TextView(context).apply {
@@ -116,7 +124,8 @@ internal class EmojiPanelView(
             text = "×"
             textSize = 22f
             gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(context, R.color.key_text))
+            setTextColor(palette.onKey)
+            background = pressRipple(palette.ripple)
             contentDescription = context.getString(R.string.emoji_search_clear)
             setOnClickListener { onClear() }
         }
@@ -129,7 +138,7 @@ internal class EmojiPanelView(
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)),
         )
         column.addView(
-            emojiGrid(results, showNoResults = query.isNotBlank(), onEmoji, onTones),
+            emojiGrid(results, showNoResults = query.isNotBlank(), onEmoji, onTones, palette),
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
         )
         attach(column)
@@ -140,6 +149,7 @@ internal class EmojiPanelView(
         showNoResults: Boolean,
         onEmoji: (EmojiItem) -> Unit,
         onTones: (View, List<String>) -> Unit,
+        palette: KeyboardPalette,
     ): ScrollView {
         val grid = LinearLayout(context).apply {
             id = R.id.emoji_result_grid
@@ -153,7 +163,7 @@ internal class EmojiPanelView(
                     text = message
                     contentDescription = message
                     gravity = Gravity.CENTER
-                    setTextColor(ContextCompat.getColor(context, R.color.key_text_secondary))
+                    setTextColor(palette.onKeySecondary)
                 }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)))
             }
             return scroll
@@ -168,7 +178,7 @@ internal class EmojiPanelView(
             val end = (built + ROW_BATCH).coerceAtMost(rows.size)
             for (i in built until end) {
                 grid.addView(
-                    emojiRow(rows[i], onEmoji, onTones),
+                    emojiRow(rows[i], onEmoji, onTones, palette.ripple),
                     LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)),
                 )
             }
@@ -185,6 +195,7 @@ internal class EmojiPanelView(
         items: List<EmojiItem>,
         onEmoji: (EmojiItem) -> Unit,
         onTones: (View, List<String>) -> Unit,
+        rippleColor: Int,
     ): LinearLayout {
         val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         items.forEach { item ->
@@ -193,6 +204,7 @@ internal class EmojiPanelView(
                 contentDescription = item.name
                 gravity = Gravity.CENTER
                 textSize = 18f
+                background = pressRipple(rippleColor)
                 setOnClickListener { onEmoji(item) }
                 if (item.toneCapable) {
                     setOnLongClickListener {
@@ -205,6 +217,9 @@ internal class EmojiPanelView(
         }
         return row
     }
+
+    private fun pressRipple(rippleColor: Int): RippleDrawable =
+        RippleDrawable(ColorStateList.valueOf(rippleColor), null, ColorDrawable(Color.WHITE))
 
     private fun attach(view: View) {
         host.addView(

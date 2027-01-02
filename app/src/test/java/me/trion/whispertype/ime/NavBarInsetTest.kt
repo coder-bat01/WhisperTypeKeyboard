@@ -38,4 +38,40 @@ class NavBarInsetTest {
     fun `negative insets are treated as zero`() {
         assertEquals(0, NavBarInset.effectiveBottomInset(-12, -4))
     }
+
+    @Test
+    fun `landscape ignores gesture inset when navigation bar inset is zero`() {
+        assertEquals(
+            0,
+            NavBarInset.effectiveBottomInset(
+                navigationBarInsetPx = 0,
+                systemGestureInsetPx = 48,
+                ignoreGestureWhenNavZero = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `landscape keeps non-zero navigation bar inset`() {
+        assertEquals(
+            48,
+            NavBarInset.effectiveBottomInset(
+                navigationBarInsetPx = 48,
+                systemGestureInsetPx = 32,
+                ignoreGestureWhenNavZero = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `portrait keeps gesture inset when navigation bar inset is zero`() {
+        assertEquals(
+            48,
+            NavBarInset.effectiveBottomInset(
+                navigationBarInsetPx = 0,
+                systemGestureInsetPx = 48,
+                ignoreGestureWhenNavZero = false,
+            ),
+        )
+    }
 }

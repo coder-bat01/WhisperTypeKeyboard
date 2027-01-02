@@ -12,6 +12,15 @@ object NavBarInset {
     ): Int {
         return maxOf(navigationBarInsetPx, systemGestureInsetPx, 0)
     }
+
+    fun effectiveBottomInset(
+        navigationBarInsetPx: Int,
+        systemGestureInsetPx: Int,
+        ignoreGestureWhenNavZero: Boolean,
+    ): Int {
+        if (ignoreGestureWhenNavZero && navigationBarInsetPx <= 0) return 0
+        return maxOf(navigationBarInsetPx, systemGestureInsetPx, 0)
+    }
     fun bottomPadding(basePaddingPx: Int, systemInsetPx: Int): Int {
         return basePaddingPx + systemInsetPx.coerceAtLeast(0)
     }
